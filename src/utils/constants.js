@@ -75,12 +75,24 @@ const CHANNELS = {
     BOT_TEST_1: '902508091680108574'
 }
 
+// Rated queues that are shut down. MSC rated moved to Recharged WFC (owner, 2026-12-02): no panel in
+// #msc-rated-matches, no pools, matches or rematches, no rated log threads. Tournament reports
+// (/report1v1, /report2v2) and WHR do not run through the rated queue and keep working.
+// The variable is for the tests, which keep MSC as their sample game (tests/setup/isolate.js).
+const RATED_QUEUE_DISABLED_GAME_TYPES = Object.freeze(
+    (process.env.RATED_QUEUE_DISABLED_GAME_TYPES ?? 'MSC')
+        .split(',')
+        .map(gameType => gameType.trim().toUpperCase())
+        .filter(Boolean)
+);
+
 const COMPETITIVE_RATED_QUEUE = {
     PREFIX: 'rated:competitive',
     STATUS_RECONCILE_INTERVAL_MS: 60000,
     EXPIRING_SOON_MINUTES: 2,
     MATCH_START_TIMEOUT_MINUTES: 5,
     MATCH_GAME_TIMEOUT_MINUTES: 30,
+    DISABLED_GAME_TYPES: RATED_QUEUE_DISABLED_GAME_TYPES,
     PANEL_CHANNELS: [
         {
             channelId: '1501486517464600657',
@@ -97,7 +109,7 @@ const COMPETITIVE_RATED_QUEUE = {
             gameType: 'MSBL',
             mode: 'competitive'
         }
-    ]
+    ].filter(panel => !RATED_QUEUE_DISABLED_GAME_TYPES.includes(panel.gameType))
 }
 
 const MSC_ALL_STADIUMS = ['The Classroom', 'The Sand Tomb', 'The Palace', 'Thunder Island', 'Pipeline Central', 'Konga Coliseum', 'The Underground', 'The Wastelands',

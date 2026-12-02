@@ -11,6 +11,9 @@ for (const name of ['DB_USER', 'DB_PASS', 'BOT_TOKEN', 'FUTBOT_TOKEN', 'MODMAIL_
 }
 // The database server is set, but to loopback: a test can never reach the production server.
 process.env.DB_SERVER = '127.0.0.1';
+// The rated queue tests use MSC as their sample game, although MSC rated is shut down in production
+// (src/utils/constants.js). The shutdown tests set this variable themselves.
+process.env.RATED_QUEUE_DISABLED_GAME_TYPES = '';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const GUARD = Symbol.for('mario-strikers.tests.networkGuard');

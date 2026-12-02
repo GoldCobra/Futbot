@@ -80,7 +80,9 @@ const RATED_ISSUE_SUPPORT_CHANNEL_BY_GAME_TYPE = {
     SMS: SMS_RATED_ISSUE_SUPPORT_CHANNEL_ID,
     MSBL: MSBL_RATED_ISSUE_SUPPORT_CHANNEL_ID
 };
-const RATED_RUNTIME_LOG_THREADS = {
+// A game whose rated queue is shut down (CONFIG.DISABLED_GAME_TYPES) has no log threads: nothing posts to,
+// reads or cleans up its old threads, so they can be deleted.
+const RATED_RUNTIME_LOG_THREADS = Object.fromEntries(Object.entries({
     SMS: {
         '1v1': '1503758084550426766',
         '2v2': '1503758128678965250'
@@ -93,7 +95,7 @@ const RATED_RUNTIME_LOG_THREADS = {
         '1v1': '1503758336439357541',
         '2v2': '1503758435450355782'
     }
-};
+}).filter(([gameType]) => !CONFIG.DISABLED_GAME_TYPES.includes(gameType)));
 const RATED_RUNTIME_LOG_INFO_FLUSH_MS = 1500;
 const RATED_RUNTIME_LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const RATED_RUNTIME_LOG_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
