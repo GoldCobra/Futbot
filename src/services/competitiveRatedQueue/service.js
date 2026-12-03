@@ -1,5 +1,6 @@
 const { recoverPendingCompetitiveWhrSync } = require('../competitiveRating');
 const { runPendingCompetitiveWhrRunner } = require('../competitiveWhrRunner');
+const { processPendingRechargedReports } = require('../rechargedReports');
 const RatedMatchDao = require('../../db/daos/ratedMatchDao');
 const ratedMatchDao = new RatedMatchDao();
 const { CANCELLED_THREAD_PREFIX, CONFIG } = require('./constants');
@@ -245,6 +246,19 @@ function scheduleCompetitiveWhrRunner(client, failureEvent) {
     return competitiveWhrRunInFlight;
 }
 
+// Recharged RANKED reports (services/rechargedReports.js) run on the tick right after the season
+// transitions: a report is rated into the season it was played in, and the tick never finalizes a
+// season while a report is being rated. A report that fails is logged here once.
+async function runPendingRechargedReports(client) {
+    return processPendingRechargedReports({
+        client,
+        onReportFailed: (report, error) => logRatedError(client, { all: true }, 'recharged.report_failed', error, {
+            report: report.Id,
+            matchId: report.ExternalMatchId
+        })
+    });
+}
+
 // Snapshots of finished matches serve Report Issue and Rematch. Old ones are rebuilt from the DB
 // on demand, so they are dropped after a week unless an issue post or a rematch still uses them.
 const REPORTABLE_MATCH_RETENTION_MS = 7 * 24 * 60 * 60_000;
@@ -265,6 +279,9 @@ async function tick(client) {
     pruneReportableMatches(now);
     await handleAutomaticSeasonTransitions(client).catch(error => {
         logBackgroundJobError(client, 'season.transition_failed', error);
+    });
+    await runPendingRechargedReports(client).catch(error => {
+        logBackgroundJobError(client, 'recharged.reports_failed', error);
     });
 
     const searches = [...state.activeSearchesById.values()];
