@@ -6,7 +6,10 @@ const { recordQueryFailure, recordQuerySuccess } = require('./connectionHealth')
 let poolPromise = null;
 let circuitOpenUntil = 0;
 
+// EENGINE: the website's rating engine could not take a write right now (src/services/competitiveEngine.js): sent
+// again later, exactly like a write the database could not take.
 const TRANSIENT_DB_CODES = new Set([
+  'EENGINE',
   'ETIMEOUT',
   'ESOCKET',
   'ECONNRESET',

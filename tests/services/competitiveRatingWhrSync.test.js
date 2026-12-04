@@ -1,23 +1,24 @@
-const mockRecordMatchCompletion = jest.fn();
-const mockRollbackMatchByNumber = jest.fn();
-const mockGetRollbackCommitState = jest.fn();
-const mockGetActiveSeason = jest.fn();
+// futbot's competitive service on the website's rating engine (its ADR 0020): results and rollbacks go to the engine,
+// the rank roles stay futbot's, and the mirror fallback and the season reads stay on the database until they move too.
+const mockCompleteMatch = jest.fn();
+const mockRollbackMatch = jest.fn();
+const mockGetBestRank = jest.fn();
 const mockGetSeasonQueueAvailability = jest.fn();
-const mockSyncCompletedMatch = jest.fn();
-const mockMarkRolledBack = jest.fn();
 const mockSyncPendingCompletedMatches = jest.fn();
 
+jest.mock('../../src/services/competitiveEngine', () => ({
+    completeMatch: (...args) => mockCompleteMatch(...args),
+    rollbackMatch: (...args) => mockRollbackMatch(...args),
+    CompetitiveEngineUnavailableError: class extends Error {}
+}));
+
 jest.mock('../../src/db/daos/competitiveRatingDao', () => jest.fn().mockImplementation(() => ({
-    getActiveSeason: (...args) => mockGetActiveSeason(...args),
     getSeasonQueueAvailability: (...args) => mockGetSeasonQueueAvailability(...args),
-    recordMatchCompletion: (...args) => mockRecordMatchCompletion(...args),
-    rollbackMatchByNumber: (...args) => mockRollbackMatchByNumber(...args),
-    getRollbackCommitState: (...args) => mockGetRollbackCommitState(...args)
+    getBestCompletedOneVOneRank: (...args) => mockGetBestRank(...args),
+    getAllRankThresholds: async () => []
 })));
 
 jest.mock('../../src/db/daos/competitiveWhrSyncDao', () => jest.fn().mockImplementation(() => ({
-    syncCompletedMatch: (...args) => mockSyncCompletedMatch(...args),
-    markRolledBack: (...args) => mockMarkRolledBack(...args),
     syncPendingCompletedMatches: (...args) => mockSyncPendingCompletedMatches(...args)
 })));
 
@@ -28,206 +29,127 @@ const {
     recoverPendingCompetitiveWhrSync
 } = require('../../src/services/competitiveRating');
 
-describe('competitiveRating WHR/TST sync hooks', () => {
-    beforeEach(() => {
-        mockRecordMatchCompletion.mockReset();
-        mockRollbackMatchByNumber.mockReset();
-        mockGetRollbackCommitState.mockReset();
-        mockGetActiveSeason.mockReset();
-        mockGetSeasonQueueAvailability.mockReset();
-        mockSyncCompletedMatch.mockReset();
-        mockMarkRolledBack.mockReset();
-        mockSyncPendingCompletedMatches.mockReset();
+const CHANGES = [
+    { playerId: 1, discordId: 'p1', teamNumber: 1, outcome: 'win', eloDelta: 50, eloAfter: 1050, rankAfter: 8 },
+    { playerId: 2, discordId: 'p2', teamNumber: 2, outcome: 'loss', eloDelta: -50, eloAfter: 950, rankAfter: 7 }
+];
 
-        mockGetActiveSeason.mockResolvedValue({ Id: 2, DisplayName: 'Burst Season 2026' });
-        mockGetSeasonQueueAvailability.mockResolvedValue({
-            canQueue: true,
-            status: 'active',
-            season: { Id: 2, DisplayName: 'Burst Season 2026' },
-            message: null
-        });
-        mockRecordMatchCompletion.mockResolvedValue([
-            { playerId: 1, discordId: 'p1', teamNumber: 1, outcome: 'win', eloDelta: 50 },
-            { playerId: 2, discordId: 'p2', teamNumber: 2, outcome: 'loss', eloDelta: 0 }
-        ]);
-        mockSyncCompletedMatch.mockResolvedValue({ syncStatus: 'synced' });
-        mockMarkRolledBack.mockResolvedValue({ syncStatus: 'rolled_back' });
-        mockGetRollbackCommitState.mockResolvedValue({
-            matchId: 88,
-            matchStatus: 'rolled_back',
-            rollbackId: 9,
-            rollbackRatedMatchId: 88,
-            rollbackSnapshotCount: 2,
-            currentChangeCount: 2,
-            whrSyncId: 14,
-            whrSyncStatus: 'rolled_back'
-        });
+const RESULT = {
+    ratedMatchId: 77,
+    matchCode: 'q-77',
+    seasonId: 4,
+    gameType: 2,
+    mode: '1v1',
+    winnerTeamNumber: 1,
+    team1Score: 3,
+    team2Score: 1,
+    homeTeamNumber: 2,
+    awayTeamNumber: 1,
+    guildId: 'guild-1'
+};
+
+describe('competitiveRating on the rating engine', () => {
+    beforeEach(() => {
+        jest.useFakeTimers();
+        mockCompleteMatch.mockReset();
+        mockRollbackMatch.mockReset();
+        mockGetBestRank.mockReset();
+        mockGetSeasonQueueAvailability.mockReset();
+        mockSyncPendingCompletedMatches.mockReset();
+        mockCompleteMatch.mockResolvedValue({ seasonId: 4, seasonName: 'Chill Season 2026', changes: CHANGES });
+        mockGetBestRank.mockResolvedValue(8);
         mockSyncPendingCompletedMatches.mockResolvedValue([{ ratedMatchId: 77, syncStatus: 'synced' }]);
     });
 
-    it('schedules WHR/TST sync after a stored competitive completion without blocking the result', async () => {
-        const result = await recordCompetitiveResult({
-            ratedMatchId: 77,
-            matchCode: 'match-77',
-            gameType: 1,
-            mode: '1v1',
-            winnerTeamNumber: 1,
-            team1Score: 2,
-            team2Score: 0,
-            homeTeamNumber: 1,
-            awayTeamNumber: 2
-        });
-
-        expect(result.changes).toHaveLength(2);
-        expect(mockSyncCompletedMatch).not.toHaveBeenCalled();
-
-        await new Promise(resolve => setTimeout(resolve, 0));
-
-        expect(mockSyncCompletedMatch).toHaveBeenCalledWith({ ratedMatchId: 77 });
+    afterEach(() => {
+        jest.useRealTimers();
     });
 
-    it('can skip automatic WHR/TST mirroring for manually linked reports', async () => {
-        const result = await recordCompetitiveResult({
-            ratedMatchId: 77,
-            matchCode: 'manual-report:match:12345',
-            gameType: 1,
-            mode: '1v1',
-            winnerTeamNumber: 1,
-            team1Score: 2,
-            team2Score: 0,
-            homeTeamNumber: 1,
-            awayTeamNumber: 2,
-            skipWhrSync: true
-        });
-
-        expect(result.changes).toHaveLength(2);
-
-        await new Promise(resolve => setTimeout(resolve, 0));
-
-        expect(mockSyncCompletedMatch).not.toHaveBeenCalled();
-    });
-
-    it('passes historical completion timestamps through for report backfills', async () => {
-        const completedAtUtc = new Date('2026-06-04T18:22:52.000Z');
-
-        await recordCompetitiveResult({
-            ratedMatchId: 77,
-            matchCode: 'manual:1:22685',
-            gameType: 1,
-            mode: '1v1',
+    it("hands a finished match to the engine and answers futbot's result shape", async () => {
+        const result = await recordCompetitiveResult({ ...RESULT, client: null });
+        expect(mockCompleteMatch).toHaveBeenCalledWith(77, {
             winnerTeamNumber: 1,
             team1Score: 3,
-            team2Score: 0,
-            homeTeamNumber: 1,
-            awayTeamNumber: 2,
-            skipWhrSync: true,
-            completedAtUtc
+            team2Score: 1,
+            homeTeamNumber: 2,
+            awayTeamNumber: 1,
+            seasonId: 4
         });
-
-        expect(mockRecordMatchCompletion).toHaveBeenCalledWith(expect.objectContaining({
-            ratedMatchId: 77,
-            matchCode: 'manual:1:22685',
-            completedAtUtc
-        }), expect.any(Function));
+        expect(result).toEqual({ seasonName: 'Chill Season 2026', seasonId: 4, changes: CHANGES });
     });
 
-    it('marks the WHR/TST sync row rolled back after a competitive rollback', async () => {
-        mockRollbackMatchByNumber.mockResolvedValue({
-            status: 'rolled_back',
-            matchId: 88,
-            rollbackId: 9,
-            gameId: 1,
-            gameCode: 'MSBL',
-            mode: '2v2',
-            matchNumber: 12,
-            snapshotCount: 2
-        });
+    it('gives the 1v1 players their best rank role right after, without holding the answer up; 2v2 changes no role', async () => {
+        const client = { guilds: { fetch: jest.fn() } };
+        await recordCompetitiveResult({ ...RESULT, client });
+        expect(mockGetBestRank).not.toHaveBeenCalled();
+        await jest.runAllTimersAsync();
+        expect(mockGetBestRank).toHaveBeenCalledWith(1, 4);
+        expect(mockGetBestRank).toHaveBeenCalledWith(2, 4);
 
+        mockGetBestRank.mockClear();
+        await recordCompetitiveResult({ ...RESULT, mode: '2v2', client });
+        await jest.runAllTimersAsync();
+        expect(mockGetBestRank).not.toHaveBeenCalled();
+    });
+
+    it('lets an engine error through to the match flow, which decides pending or failure', async () => {
+        const unavailable = Object.assign(new Error('engine down'), { code: 'EENGINE' });
+        mockCompleteMatch.mockRejectedValue(unavailable);
+        await expect(recordCompetitiveResult({ ...RESULT, client: null })).rejects.toBe(unavailable);
+    });
+
+    it('refuses a result without a rated match id instead of asking the engine', async () => {
+        await expect(recordCompetitiveResult({ ...RESULT, ratedMatchId: null, client: null })).rejects.toThrow('RatedMatch not found for q-77');
+        expect(mockCompleteMatch).not.toHaveBeenCalled();
+    });
+
+    it('rolls back through the engine; a missing match answers null; the 1v1 players get their roles again', async () => {
+        mockRollbackMatch.mockResolvedValueOnce(null);
+        await expect(rollbackCompetitiveMatch({ gameId: 2, mode: '1v1', matchNumber: 5, reason: 'wrong', rolledBackByDiscordId: 's' })).resolves.toBeNull();
+
+        const summary = {
+            mode: '1v1',
+            seasonId: 4,
+            currentRatings: [{ playerId: 1, discordId: 'p1' }, { playerId: 2, discordId: 'p2' }]
+        };
+        mockRollbackMatch.mockResolvedValueOnce(summary);
+        const client = { guilds: { fetch: jest.fn() } };
         const result = await rollbackCompetitiveMatch({
-            gameId: 1,
-            mode: '2v2',
-            matchNumber: 12,
+            gameId: 2,
+            mode: '1v1',
+            matchNumber: 5,
+            reason: 'wrong report',
+            rolledBackByDiscordId: 'staff-1',
+            client,
+            guildId: 'guild-1'
+        });
+        expect(result).toBe(summary);
+        expect(mockRollbackMatch).toHaveBeenLastCalledWith({
+            gameId: 2,
+            mode: '1v1',
+            matchNumber: 5,
             reason: 'wrong report',
             rolledBackByDiscordId: 'staff-1'
         });
-
-        expect(mockMarkRolledBack).toHaveBeenCalledWith({ ratedMatchId: 88 });
-        expect(mockGetRollbackCommitState).toHaveBeenCalledWith({
-            gameId: 1,
-            mode: '2v2',
-            matchNumber: 12
-        });
-        expect(result.whrSync).toEqual({ syncStatus: 'rolled_back' });
-        expect(result.dbVerification).toEqual(expect.objectContaining({
-            verified: true,
-            matchStatus: 'rolled_back',
-            rollbackId: 9,
-            whrSyncStatus: 'rolled_back'
-        }));
-    });
-
-    it('rejects a rollback success response when the DB readback does not show the match rolled back', async () => {
-        mockRollbackMatchByNumber.mockResolvedValue({
-            status: 'rolled_back',
-            matchId: 88,
-            rollbackId: 9,
-            gameId: 1,
-            gameCode: 'MSBL',
-            mode: '1v1',
-            matchNumber: 12,
-            snapshotCount: 2
-        });
-        mockGetRollbackCommitState.mockResolvedValue({
-            matchId: 88,
-            matchStatus: 'completed',
-            rollbackId: 9,
-            rollbackRatedMatchId: 88,
-            rollbackSnapshotCount: 2,
-            currentChangeCount: 2,
-            whrSyncId: 14,
-            whrSyncStatus: 'rolled_back'
-        });
-
-        await expect(rollbackCompetitiveMatch({
-            gameId: 1,
-            mode: '1v1',
-            matchNumber: 12,
-            reason: 'wrong report',
-            rolledBackByDiscordId: 'staff-1'
-        })).rejects.toThrow("RatedMatch status is 'completed', expected 'rolled_back'");
+        await jest.runAllTimersAsync();
+        expect(mockGetBestRank).toHaveBeenCalledWith(1, 4);
+        expect(mockGetBestRank).toHaveBeenCalledWith(2, 4);
     });
 
     it('exposes DB-backed WHR/TST sync recovery for startup and tick retries', async () => {
         const result = await recoverPendingCompetitiveWhrSync();
-
         expect(mockSyncPendingCompletedMatches).toHaveBeenCalledTimes(1);
         expect(result).toEqual([{ ratedMatchId: 77, syncStatus: 'synced' }]);
     });
 
-    it('keeps active queue availability open even when WHR/TST backfill is not configured yet', async () => {
-        const result = await getSeasonQueueAvailability();
-
-        expect(result).toEqual({
-            canQueue: true,
-            status: 'active',
-            season: { Id: 2, DisplayName: 'Burst Season 2026' },
-            message: null
-        });
-    });
-
-    it('keeps existing season availability blocks unchanged', async () => {
-        mockGetSeasonQueueAvailability.mockResolvedValue({
+    it('keeps existing season availability answers unchanged', async () => {
+        const availability = {
             canQueue: false,
             status: 'scheduled',
             season: { Id: 2, DisplayName: 'Burst Season 2026' },
             message: 'Season has not started yet. Rated matches open soon.'
-        });
-
-        await expect(getSeasonQueueAvailability()).resolves.toEqual({
-            canQueue: false,
-            status: 'scheduled',
-            season: { Id: 2, DisplayName: 'Burst Season 2026' },
-            message: 'Season has not started yet. Rated matches open soon.'
-        });
+        };
+        mockGetSeasonQueueAvailability.mockResolvedValue(availability);
+        await expect(getSeasonQueueAvailability()).resolves.toEqual(availability);
     });
 });

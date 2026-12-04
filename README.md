@@ -48,9 +48,10 @@ GitHub Actions runs the same checks (`npm ci`, lint, tests on Node 24) on every 
 | `index.js` | Client, event wiring, login with retry, shutdown |
 | `src/commands` | Slash commands (`general`, `mslstaff`) and the loader that registers and dispatches them |
 | `src/services/competitiveRatedQueue` | The rated queue (see below); `service.js` is its public API |
-| `src/services/competitiveRating.js` | Match results (ELO), rollback, rank roles, season lookups |
+| `src/services/competitiveRating.js` | Match results and rollbacks through the website's rating engine, rank roles, season lookups |
+| `src/services/competitiveEngine.js` | The website's competitive rating engine (its ADR 0020): rates every result, report and rollback; an engine that cannot be reached counts as a transient write error (`EENGINE`), so the pending writes send it again |
 | `src/services/competitiveWhrRunner.js`, `wholeHistoryRating.js` | Whole History Rating of the legacy 1v1 history |
-| `src/services/manualReport.js` | `/report1v1` and `/report2v2` |
+| `src/services/manualReport.js` | `/report1v1` and `/report2v2`, stored and rated by the engine in one transaction |
 | `src/services/competitiveRating.js` `processRankRoleSyncs` | Recharged RANKED reports are rated by the website (its ADR 0019); the tick gives the players the rank roles the website asks for in `CompetitiveRankRoleSync` |
 | `src/db/sqlClient.js` | Connection pool, retries of transient errors, circuit breaker |
 | `src/db/connectionHealth.js` | Database reachability from query outcomes (outage start and end) |
@@ -118,4 +119,4 @@ MSBL has no setup and starts in `awaiting_winner`. The DB row (`RatedMatch.Statu
 
 ## Competitive DB Operations
 
-Competitive migration/reset/rebuild scripts live in `scripts/` and are exposed through `package.json` scripts. They operate only on the configured competitive schema and the shared `dbo.Player` identity table.
+Competitive migration/reset scripts live in `scripts/` and are exposed through `package.json` scripts. They operate only on the configured competitive schema and the shared `dbo.Player` identity table. Partition rebuilds, season award rebuilds and late legacy results are the website's (`npm run ops:competitive-rebuild` in its `apps/api`).

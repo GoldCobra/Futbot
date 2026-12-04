@@ -19,8 +19,6 @@
     "db:migrate:competitive-season-lifecycle": "node scripts/migrateCompetitiveSeasonLifecycle.js",
     "db:migrate:competitive-season-rewards": "node scripts/migrateCompetitiveSeasonRewards.js",
     "db:migrate:competitive-season-awards": "node scripts/migrateCompetitiveSeasonAwards.js",
-    "db:rebuild:competitive-season-rewards": "node scripts/rebuildCompetitiveSeasonRewards.js",
-    "db:rebuild:competitive-season-awards": "node scripts/rebuildCompetitiveSeasonAwards.js",
     "db:reset:competitive-live-test": "node scripts/resetCompetitiveLiveTestData.js",
     "whr:status": "node scripts/auditCompetitiveWhrSync.js",
     "whr:recalc": "node scripts/recalculateLegacyWhr.js",

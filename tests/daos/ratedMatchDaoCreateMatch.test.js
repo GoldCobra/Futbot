@@ -1,96 +1,65 @@
-const RatedMatchDao = require('../../src/db/daos/ratedMatchDao');
-
-describe('RatedMatchDao.createMatchWithDetails', () => {
-    afterEach(() => {
-        jest.restoreAllMocks();
-    });
-
-    function createMatchInput() {
-        return {
-            matchCode: 'manual:1:123',
-            gameId: 3,
-            mode: '1v1',
-            firstTo: 2,
-            seasonId: 2,
-            homeTeamNumber: 1,
-            awayTeamNumber: 2,
-            participants: [
-                { discordId: '111', teamNumber: 1, isRepresentative: true },
-                { discordId: '222', teamNumber: 2, isRepresentative: true }
-            ],
-            guildId: 'guild-1',
-            panelChannelId: 'channel-1',
-            threadId: null,
-            threadUrl: null
-        };
+// The match flow activates a match it created; one the season end (or a cancel) closed meanwhile is never revived.
+jest.mock('../../src/db/sqlClient', () => {
+    const queries = [];
+    class Transaction {
+        async begin() {}
+        async commit() {}
+        async rollback() {}
+        request() {
+            const inputs = {};
+            return {
+                input(key, value) {
+                    inputs[key] = value;
+                    return this;
+                },
+                async query(query) {
+                    queries.push({ query, inputs });
+                    if (query.includes('THROW 51022') && inputs.matchId === 99) {
+                        const error = new Error('RatedMatch is no longer being created; it is not activated.');
+                        error.number = 51022;
+                        throw error;
+                    }
+                    if (query.includes('OUTPUT INSERTED.Id')) {
+                        return { recordset: [{ Id: 500 + queries.length, PlayerId: inputs.playerId, DiscordId: inputs.discordId, TeamNumber: inputs.teamNumber, IsRepresentative: inputs.isRepresentative }] };
+                    }
+                    return { recordset: [], rowsAffected: [1] };
+                }
+            };
+        }
     }
+    return {
+        executeQuery: jest.fn(),
+        getPool: jest.fn(async () => ({})),
+        sql: { ISOLATION_LEVEL: { READ_COMMITTED: 'READ_COMMITTED', SERIALIZABLE: 'SERIALIZABLE' }, Transaction },
+        __queries: queries
+    };
+});
 
-    it('does not re-activate an existing active match code', async () => {
-        const dao = new RatedMatchDao();
-        jest.spyOn(dao, 'createMatchHeader').mockResolvedValue({
-            id: 99,
-            matchNumber: 7,
-            seasonMatchNumber: 3,
-            seasonId: 2,
-            status: 'active',
-            existing: true
-        });
-        const activateMatch = jest.spyOn(dao, 'activateMatch').mockResolvedValue([]);
+const RatedMatchDao = require('../../src/db/daos/ratedMatchDao');
+const { __queries: queries } = require('../../src/db/sqlClient');
 
-        const result = await dao.createMatchWithDetails(createMatchInput());
-
-        expect(result.id).toBe(99);
-        expect(activateMatch).not.toHaveBeenCalled();
+describe('RatedMatchDao.activateMatch', () => {
+    beforeEach(() => {
+        queries.length = 0;
     });
 
-    it('returns match numbering details from createMatchWithDetails', async () => {
-        const dao = new RatedMatchDao();
-        jest.spyOn(dao, 'createMatchHeader').mockResolvedValue({
-            id: 99,
-            matchNumber: 7,
-            seasonMatchNumber: 3,
-            seasonId: 2,
-            status: 'creating',
-            existing: false
-        });
-        const activateMatch = jest.spyOn(dao, 'activateMatch').mockResolvedValue([]);
+    const participants = [
+        { playerId: 11, discordId: '111', teamNumber: 1, isRepresentative: true },
+        { playerId: 22, discordId: '222', teamNumber: 2, isRepresentative: true }
+    ];
 
-        const input = createMatchInput();
-        const result = await dao.createMatchWithDetails(input);
-
-        expect(result).toEqual({
-            id: 99,
-            matchNumber: 7,
-            seasonMatchNumber: 3,
-            seasonId: 2,
-            status: 'creating',
-            existing: false
-        });
-        expect(activateMatch).toHaveBeenCalledWith(expect.objectContaining({
-            matchId: 99,
-            participants: input.participants
-        }));
+    it('activates only a match that is still being created and then adds its participants', async () => {
+        const inserted = await new RatedMatchDao().activateMatch({ matchId: 7, panelChannelId: 'p', threadId: 't', threadUrl: 'u', participants });
+        const activation = queries[0].query;
+        expect(activation).toContain("Status = 'active'");
+        expect(activation).toContain("AND Status = 'creating'");
+        expect(activation).toContain('IF @@ROWCOUNT = 0');
+        expect(inserted).toHaveLength(2);
     });
 
-    it('still activates an existing creating match code so interrupted creates can recover', async () => {
-        const dao = new RatedMatchDao();
-        jest.spyOn(dao, 'createMatchHeader').mockResolvedValue({
-            id: 100,
-            matchNumber: 8,
-            seasonMatchNumber: 4,
-            seasonId: 2,
-            status: 'creating',
-            existing: true
-        });
-        const activateMatch = jest.spyOn(dao, 'activateMatch').mockResolvedValue([]);
-
-        const input = createMatchInput();
-        const result = await dao.createMatchWithDetails(input);
-
-        expect(result.id).toBe(100);
-        expect(activateMatch).toHaveBeenCalledWith(expect.objectContaining({
-            matchId: 100,
-            participants: input.participants
-        }));
+    it('throws for a match that is no longer being created, before any participant row', async () => {
+        await expect(new RatedMatchDao().activateMatch({ matchId: 99, panelChannelId: 'p', threadId: 't', threadUrl: 'u', participants }))
+            .rejects.toMatchObject({ number: 51022 });
+        expect(queries.filter(entry => entry.query.includes('RatedMatchParticipant'))).toHaveLength(0);
     });
 });

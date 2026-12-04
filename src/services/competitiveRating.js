@@ -1,7 +1,10 @@
+// The competitive side of futbot's matches. The rating itself is the website's (its ADR 0020): a finished queue match
+// and a rollback go to the website's rating engine (competitiveEngine.js), and futbot keeps the Discord side: rank roles,
+// the season's role wipe, and the reads its threads and matchmaking show.
 const CompetitiveRatingDao = require('../db/daos/competitiveRatingDao');
 const CompetitiveWhrSyncDao = require('../db/daos/competitiveWhrSyncDao');
 const CONSTANTS = require('../utils/constants');
-const { getKFactor, ELO_DIVISOR } = require('../utils/competitiveConstants');
+const engine = require('./competitiveEngine');
 
 const dao = new CompetitiveRatingDao();
 const whrSyncDao = new CompetitiveWhrSyncDao();
@@ -20,12 +23,6 @@ let rankThresholdCache = {
     expiresAt: 0,
     rows: null
 };
-
-// placementK: K of a placement match by the partition's placement rules (getPlacementRules); 100 everywhere but MSC 1v1.
-function calculateCompetitiveEloDelta(myElo, opponentElo, score, isPlacement, placementK = getKFactor(myElo, true)) {
-    const expected = 1 / (1 + Math.pow(10, (opponentElo - myElo) / ELO_DIVISOR));
-    return (isPlacement ? placementK : getKFactor(myElo, false)) * (score - expected);
-}
 
 async function getCachedRankThresholds({ force = false } = {}) {
     const now = Date.now();
@@ -202,14 +199,6 @@ function scheduleOneVOneRankRoleUpdate(changes, seasonId, client, guildId) {
     }, 0).unref?.();
 }
 
-function scheduleCompetitiveWhrSync(ratedMatchId) {
-    if (!ratedMatchId) return;
-    setTimeout(() => {
-        whrSyncDao.syncCompletedMatch({ ratedMatchId })
-            .catch(error => console.warn(`[CompetitiveRating] WHR/TST sync failed: ${error.message}`));
-    }, 0).unref?.();
-}
-
 async function recoverPendingCompetitiveWhrSync() {
     const results = await whrSyncDao.syncPendingCompletedMatches();
     const failed = results.filter(result => result.syncStatus === 'failed');
@@ -219,11 +208,13 @@ async function recoverPendingCompetitiveWhrSync() {
     return results;
 }
 
+// A finished queue match, rated by the website's engine (which also writes its legacy mirror). Answers futbot's shape,
+// { seasonName, seasonId, changes }; the 1v1 players' rank roles follow right after, without holding the answer up.
+// An engine that cannot be reached throws a transient error (EENGINE), so the pending-write queue sends it again.
 async function recordCompetitiveResult({
     ratedMatchId,
     matchCode,
     seasonId,
-    gameType,
     mode,
     winnerTeamNumber,
     team1Score,
@@ -231,103 +222,34 @@ async function recordCompetitiveResult({
     homeTeamNumber,
     awayTeamNumber,
     client,
-    guildId,
-    skipWhrSync = false,
-    completedAtUtc = null
+    guildId
 }) {
-    const season = seasonId
-        ? await dao.getSeasonById(seasonId)
-        : await dao.getActiveSeason();
-    if (!season) return null;
-
-    const changes = await dao.recordMatchCompletion({
-        ratedMatchId,
-        matchCode,
-        seasonId: season.Id,
-        gameType,
-        mode,
+    if (!ratedMatchId) {
+        throw new Error(`RatedMatch not found for ${matchCode}`);
+    }
+    const result = await engine.completeMatch(ratedMatchId, {
         winnerTeamNumber,
         team1Score,
         team2Score,
         homeTeamNumber,
         awayTeamNumber,
-        completedAtUtc
-    }, calculateCompetitiveEloDelta);
+        seasonId: seasonId ?? null
+    });
 
     if (mode === '1v1') {
-        scheduleOneVOneRankRoleUpdate(changes, season.Id, client, guildId);
-    }
-    if (!skipWhrSync) {
-        scheduleCompetitiveWhrSync(ratedMatchId);
+        scheduleOneVOneRankRoleUpdate(result.changes, result.seasonId, client, guildId);
     }
 
     return {
-        seasonName: season.DisplayName,
-        seasonId: season.Id,
-        changes
+        seasonName: result.seasonName,
+        seasonId: result.seasonId,
+        changes: result.changes
     };
 }
 
-async function rebuildRatingPartition({ seasonId, gameId, mode }) {
-    return dao.rebuildRatingPartition({ seasonId, gameId, mode }, calculateCompetitiveEloDelta);
-}
-
-function buildRollbackVerification(rollback, state) {
-    const errors = [];
-
-    if (!state) {
-        errors.push('match readback returned no row');
-    } else {
-        if (Number(state.matchId) !== Number(rollback.matchId)) {
-            errors.push(`readback match id ${state.matchId} did not match rollback match id ${rollback.matchId}`);
-        }
-        if (state.matchStatus !== 'rolled_back') {
-            errors.push(`RatedMatch status is '${state.matchStatus}', expected 'rolled_back'`);
-        }
-        if (!state.rollbackId) {
-            errors.push('rollback audit row is missing');
-        } else if (Number(state.rollbackId) !== Number(rollback.rollbackId)) {
-            errors.push(`rollback audit row is #${state.rollbackId}, expected #${rollback.rollbackId}`);
-        }
-        if (!state.rollbackRatedMatchId) {
-            errors.push('rollback audit row is not linked to a RatedMatch');
-        } else if (Number(state.rollbackRatedMatchId) !== Number(rollback.matchId)) {
-            errors.push(`rollback audit row points to RatedMatch ${state.rollbackRatedMatchId}, expected ${rollback.matchId}`);
-        }
-        if (!rollback.alreadyRolledBack && Number(state.rollbackSnapshotCount) < Number(rollback.snapshotCount ?? 0)) {
-            errors.push(`rollback snapshot count is ${state.rollbackSnapshotCount}, expected at least ${rollback.snapshotCount}`);
-        }
-        if (rollback.whrSync?.syncStatus === 'rolled_back' && state.whrSyncStatus !== 'rolled_back') {
-            errors.push(`WHR/TST sync status is '${state.whrSyncStatus ?? 'missing'}', expected 'rolled_back'`);
-        }
-    }
-
-    return {
-        verified: errors.length === 0,
-        errors,
-        matchId: state?.matchId ?? null,
-        matchStatus: state?.matchStatus ?? null,
-        rollbackId: state?.rollbackId ?? null,
-        rollbackSnapshotCount: state?.rollbackSnapshotCount ?? 0,
-        currentChangeCount: state?.currentChangeCount ?? 0,
-        whrSyncId: state?.whrSyncId ?? null,
-        whrSyncStatus: state?.whrSyncStatus ?? null
-    };
-}
-
-async function verifyRollbackCommitted(rollback) {
-    const state = await dao.getRollbackCommitState({
-        gameId: rollback.gameId,
-        mode: rollback.mode,
-        matchNumber: rollback.matchNumber
-    });
-    const verification = buildRollbackVerification(rollback, state);
-    if (!verification.verified) {
-        throw new Error(`Rollback DB verification failed for ${rollback.gameCode} ${rollback.mode} #${rollback.matchNumber}: ${verification.errors.join('; ')}`);
-    }
-    return verification;
-}
-
+// A rollback by game, mode and match number, done by the website's engine: the partition rebuilt, the mirror taken back
+// and the state read back there. Null when no match has that number; a refusal (wrong status, failed read-back) throws
+// with the engine's message. The rolled-back match's 1v1 players get their rank roles again.
 async function rollbackCompetitiveMatch({
     gameId,
     mode,
@@ -337,26 +259,8 @@ async function rollbackCompetitiveMatch({
     client,
     guildId
 }) {
-    const rollback = await dao.rollbackMatchByNumber({
-        gameId,
-        mode,
-        matchNumber,
-        reason,
-        rolledBackByDiscordId
-    }, calculateCompetitiveEloDelta);
+    const rollback = await engine.rollbackMatch({ gameId, mode, matchNumber, reason, rolledBackByDiscordId });
     if (!rollback) return null;
-
-    try {
-        rollback.whrSync = await whrSyncDao.markRolledBack({ ratedMatchId: rollback.matchId });
-    } catch (error) {
-        rollback.whrSync = {
-            syncStatus: 'failed',
-            lastError: error.message
-        };
-        console.warn(`[CompetitiveRating] Rollback WHR/TST sync failed: ${error.message}`);
-    }
-
-    rollback.dbVerification = await verifyRollbackCommitted(rollback);
 
     if (rollback.mode === '1v1') {
         setTimeout(() => {
@@ -419,13 +323,10 @@ module.exports = {
     activateDueSeason,
     getAllRankThresholds,
     getDefaultCompetitiveRating,
-    calculateCompetitiveEloDelta,
-    rebuildRatingPartition,
-    scheduleCompetitiveWhrSync,
     recoverPendingCompetitiveWhrSync,
     processRankRoleSyncs,
+    updateOneVOneRankRoles,
     __private: {
-        buildRollbackVerification,
         resetRankRoleRetries: () => rankRoleRetries.clear()
     }
 };

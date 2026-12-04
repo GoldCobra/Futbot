@@ -229,6 +229,8 @@ class RatedMatchDao {
         await transaction.begin(sql.ISOLATION_LEVEL.READ_COMMITTED);
 
         try {
+            // Only a match still being created: one the season end (or a cancel) closed meanwhile is never revived,
+            // so the match flow's activation-failure path takes it.
             await runRequest(
                 transaction,
                 `UPDATE ${T.ratedMatch}
@@ -239,7 +241,10 @@ class RatedMatchDao {
                      ActivatedAtUtc = SYSUTCDATETIME(),
                      CancelledAtUtc = NULL,
                      CancelReason = NULL
-                 WHERE Id = @matchId`,
+                 WHERE Id = @matchId
+                   AND Status = 'creating';
+                 IF @@ROWCOUNT = 0
+                     THROW 51022, 'RatedMatch is no longer being created; it is not activated.', 1;`,
                 {
                     matchId,
                     panelChannelId: panelChannelId ?? null,
@@ -284,51 +289,6 @@ class RatedMatchDao {
             await transaction.rollback().catch(() => {});
             throw err;
         }
-    }
-
-    async createMatchWithDetails({
-        matchCode,
-        gameType,
-        gameId,
-        mode,
-        modeCode,
-        firstTo,
-        seasonId,
-        homeTeamNumber,
-        awayTeamNumber,
-        participants,
-        guildId,
-        panelChannelId,
-        threadId,
-        threadUrl
-    }) {
-        const header = await this.createMatchHeader({
-            matchCode,
-            gameId: gameId ?? gameType,
-            modeCode: modeCode ?? mode,
-            firstTo,
-            seasonId,
-            homeTeamNumber,
-            awayTeamNumber,
-            guildId
-        });
-        if (!header.existing || String(header.status ?? '').toLowerCase() === 'creating') {
-            await this.activateMatch({
-                matchId: header.id,
-                panelChannelId,
-                threadId,
-                threadUrl,
-                participants
-            });
-        }
-        return {
-            id: header.id,
-            matchNumber: header.matchNumber,
-            seasonMatchNumber: header.seasonMatchNumber,
-            seasonId: header.seasonId,
-            status: header.status,
-            existing: header.existing
-        };
     }
 
     async recordGame({
