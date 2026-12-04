@@ -1,6 +1,8 @@
 const state = {
     client: null,
     reconcileTimer: null,
+    // The engine loop's timer (service.js): the website engine's Discord events and rank role requests.
+    engineTimer: null,
     panelMetaByChannelId: new Map(),
     activeSearchesById: new Map(),
     activeSearchesByUserId: new Map(),

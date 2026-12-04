@@ -1,5 +1,4 @@
-const { processRankRoleSyncs, recoverPendingCompetitiveWhrSync } = require('../competitiveRating');
-const { runPendingCompetitiveWhrRunner } = require('../competitiveWhrRunner');
+const { processRankRoleSyncs } = require('../competitiveRating');
 const UTIL_CONSTANTS = require('../../utils/constants');
 const RatedMatchDao = require('../../db/daos/ratedMatchDao');
 const ratedMatchDao = new RatedMatchDao();
@@ -91,7 +90,7 @@ const {
     warnSearchAboutExpiry
 } = require('./matchmaking');
 const { reconcileActiveMatchControls } = require('./watchdog');
-const { handleAutomaticSeasonTransitions } = require('./season');
+const { processDiscordEvents } = require('./season');
 const { handleInteraction, isCompetitiveRatedInteraction } = require('./interactionRouter');
 const { logBackgroundJobError, startDbOutageLog, stopDbOutageLog } = require('./dbOutage');
 
@@ -208,88 +207,37 @@ async function reconcileAllPanels(client) {
     }
 }
 
-function summarizeWhrGame(game) {
-    const written = game.historyInserted + game.historyUpdated + game.historyDeleted + game.ratingsUpdated;
-    return `${game.gameType}:${game.reason}:matches=${game.matches}:players=${game.players}:written=${written}:sync=${game.syncRows}:${game.durationMs}ms`;
-}
+// The website's engine (its ADR 0020) leaves futbot's Discord work in two tables: the events of its season steps and
+// background jobs (CompetitiveDiscordEvent: searches closed, cancelled matches' threads, the season start's role wipe,
+// log lines) and the rank roles of the players it rated (CompetitiveRankRoleSync). Every 5 s one run works off the
+// events in Id order, then the rank role requests, so a season start's wipe always comes before any new-season grant.
+// Runs never overlap, and the tick never waits for one.
+const ENGINE_LOOP_INTERVAL_MS = 5_000;
+let engineRun = null;
 
-async function recoverPendingCompetitiveWhrRunner(client) {
-    const result = await runPendingCompetitiveWhrRunner?.();
-    const changedGames = (result?.games ?? []).filter(game => (
-        game.historyInserted + game.historyUpdated + game.historyDeleted + game.ratingsUpdated + game.syncRows > 0
-    ));
-    const legacyStatsRows = result?.legacyStats?.stampedRows ?? 0;
-    if (changedGames.length || legacyStatsRows > 0 || result?.tstRows > 0) {
-        logRatedInfo(client, { all: true }, 'whr.recalc_complete', {
-            games: changedGames.map(summarizeWhrGame).join(',') || 'unchanged',
-            legacyStats: `${legacyStatsRows}:1v1=${result?.legacyStats?.countedSingles ?? 0}:2v2=${result?.legacyStats?.countedDoubles ?? 0}`,
-            tstRows: result?.tstRows ?? 0
-        });
-    }
-    return result;
-}
-
-// The recalculation runs beside the match engine: ticks never wait for it, and at most one run is active.
-let competitiveWhrRunInFlight = null;
-
-function scheduleCompetitiveWhrRunner(client, failureEvent) {
-    if (!competitiveWhrRunInFlight) {
-        competitiveWhrRunInFlight = recoverPendingCompetitiveWhrRunner(client)
-            .catch(error => {
-                console.error(`[RatedQueue] WHR recalculation failed: ${error.message}`);
-                logBackgroundJobError(client, failureEvent, error);
-            })
+function runEngineWork(client) {
+    if (!engineRun) {
+        const events = processDiscordEvents(client)
+            .catch(error => logBackgroundJobError(client, 'engine_events.failed', error));
+        const done = events
+            .then(() => processRankRoleSyncs(client, UTIL_CONSTANTS.GUILD_ID))
+            .catch(error => logBackgroundJobError(client, 'rank_roles.sync_failed', error))
             .finally(() => {
-                competitiveWhrRunInFlight = null;
+                engineRun = null;
             });
+        engineRun = { events, done };
     }
-    return competitiveWhrRunInFlight;
+    return engineRun;
 }
 
-// The website rates Recharged RANKED reports itself (its ADR 0019) and asks for the players' rank roles in
-// CompetitiveRankRoleSync. The season transitions and those requests run one at a time, in one line, whether the tick,
-// the start-up, /ratedsetup or /ratedreset starts them, so a season start's role wipe always finishes before roles are
-// given again. Discord never holds up the tick: the requests run detached, and while a run waits or runs, the
-// transitions take their place in line right behind it without being waited for. At most one run and one transitions
-// job wait in line. The website's rating and the transitions keep apart through the season transition app lock.
-let seasonWorkTail = Promise.resolve();
-let rankRoleRunsInLine = 0;
-let rankRoleSyncWaiting = false;
-let transitionsInLine = null;
-
-function runSeasonWork(work) {
-    const run = seasonWorkTail.then(work);
-    seasonWorkTail = run.catch(() => {});
-    return run;
-}
-
-// The season transitions in line: resolves when they are done, or at once while a rank role run holds the line. A
-// failure goes to onFailure (of the call that put them in line) and never rejects.
-function runSeasonTransitions(client, onFailure) {
-    const waitForThem = rankRoleRunsInLine === 0;
-    if (!transitionsInLine) {
-        transitionsInLine = runSeasonWork(async () => {
-            transitionsInLine = null;
-            await handleAutomaticSeasonTransitions(client);
-        }).catch(onFailure);
+function startEngineLoop(client) {
+    if (state.engineTimer) {
+        return;
     }
-    return waitForThem ? transitionsInLine : Promise.resolve();
-}
-
-function syncRequestedRankRoles(client, failureEvent) {
-    if (rankRoleSyncWaiting) return seasonWorkTail;
-    rankRoleSyncWaiting = true;
-    rankRoleRunsInLine += 1;
-    return runSeasonWork(async () => {
-        rankRoleSyncWaiting = false;
-        try {
-            await processRankRoleSyncs(client, UTIL_CONSTANTS.GUILD_ID);
-        } catch (error) {
-            logBackgroundJobError(client, failureEvent, error);
-        } finally {
-            rankRoleRunsInLine -= 1;
-        }
-    });
+    state.engineTimer = setInterval(() => {
+        runEngineWork(client);
+    }, ENGINE_LOOP_INTERVAL_MS);
+    state.engineTimer.unref?.();
 }
 
 // Snapshots of finished matches serve Report Issue and Rematch. Old ones are rebuilt from the DB
@@ -310,8 +258,6 @@ function pruneReportableMatches(now) {
 async function tick(client) {
     const now = Date.now();
     pruneReportableMatches(now);
-    await runSeasonTransitions(client, error => logBackgroundJobError(client, 'season.transition_failed', error));
-    syncRequestedRankRoles(client, 'rank_roles.sync_failed');
 
     const searches = [...state.activeSearchesById.values()];
     for (const search of searches) {
@@ -341,10 +287,6 @@ async function tick(client) {
     await recoverCompletedThreadFinalizations(client, now).catch(error => {
         logBackgroundJobError(client, 'thread.finalize_recovery_failed', error);
     });
-    await recoverPendingCompetitiveWhrSync?.().catch(error => {
-        logBackgroundJobError(client, 'whr.sync_recovery_failed', error);
-    });
-    scheduleCompetitiveWhrRunner(client, 'whr.runner_recovery_failed');
     await runPendingCompetitiveDbOps(client).catch(error => {
         logBackgroundJobError(client, 'competitive_db.pending_recovery_failed', error);
     });
@@ -352,7 +294,7 @@ async function tick(client) {
     await reconcileAllPanels(client);
 }
 
-// A slow tick (season finalization, a guild-wide rank role sweep) must not overlap the next one.
+// A slow tick (Discord or the database answering slowly) must not overlap the next one.
 let tickInFlight = false;
 
 function startReconcileLoop(client) {
@@ -405,11 +347,9 @@ async function ensureCompetitiveRatedQueue(client) {
     for (const meta of state.panelMetaByChannelId.values()) {
         meta.channelLockApplied = false;
     }
-    await runSeasonTransitions(client, err => {
-        console.error(`[RatedQueue] Season transition recovery failed: ${err.message}`);
-        logBackgroundJobError(client, 'season.transition_recovery_failed', err);
-    });
-    syncRequestedRankRoles(client, 'rank_roles.sync_recovery_failed');
+    // The engine's events once before the panels, with the restored matches known; the loop does the rest.
+    startEngineLoop(client);
+    await runEngineWork(client).events;
     try {
         await reconcileAllPanels(client);
     } catch (err) {
@@ -424,13 +364,6 @@ async function ensureCompetitiveRatedQueue(client) {
         console.error(`[RatedQueue] Completed thread recovery failed: ${err.message}`);
         logBackgroundJobError(client, 'thread.finalize_recovery_initial_failed', err);
     }
-    try {
-        await recoverPendingCompetitiveWhrSync?.();
-    } catch (err) {
-        console.error(`[RatedQueue] WHR/TST sync recovery failed: ${err.message}`);
-        logBackgroundJobError(client, 'whr.sync_recovery_initial_failed', err);
-    }
-    scheduleCompetitiveWhrRunner(client, 'whr.runner_recovery_initial_failed');
     try {
         await runPendingCompetitiveDbOps(client);
     } catch (err) {
@@ -448,6 +381,10 @@ async function stopCompetitiveRatedQueue() {
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
+    }
+    if (state.engineTimer) {
+        clearInterval(state.engineTimer);
+        state.engineTimer = null;
     }
     stopDbOutageLog();
     clearMatchmakingRetryTimers();
@@ -512,20 +449,20 @@ async function resetCompetitiveRatedQueue(client) {
 }
 
 function __resetState() {
-    seasonWorkTail = Promise.resolve();
-    rankRoleRunsInLine = 0;
-    rankRoleSyncWaiting = false;
-    transitionsInLine = null;
+    engineRun = null;
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
+    }
+    if (state.engineTimer) {
+        clearInterval(state.engineTimer);
+        state.engineTimer = null;
     }
     resetRuntimePersist();
     stopDbOutageLog();
     runtimeStateRecovered = false;
     state.runtimeRecoveryInFlight = null;
     tickInFlight = false;
-    competitiveWhrRunInFlight = null;
 
     for (const search of state.activeSearchesById.values()) {
         clearSearchTimers(search);
@@ -649,10 +586,9 @@ module.exports = {
     __resetState,
     __runMatchmakingForTests: tryCreateMatches,
     __runRuntimeLogCleanupForTests: runRatedRuntimeLogCleanup,
-    __runSeasonTransitionsForTests: handleAutomaticSeasonTransitions,
+    __runEngineWorkForTests: client => runEngineWork(client).done,
     __seedStateForTests,
     __tickForTests: tick,
-    __seasonWorkForTests: () => seasonWorkTail,
     applyLoserChoice,
     areSinglesSearchesCompatible,
     buildBalancedDoublesTeams,

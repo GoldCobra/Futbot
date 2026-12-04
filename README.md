@@ -48,15 +48,14 @@ GitHub Actions runs the same checks (`npm ci`, lint, tests on Node 24) on every 
 | `index.js` | Client, event wiring, login with retry, shutdown |
 | `src/commands` | Slash commands (`general`, `mslstaff`) and the loader that registers and dispatches them |
 | `src/services/competitiveRatedQueue` | The rated queue (see below); `service.js` is its public API |
-| `src/services/competitiveRating.js` | Match results and rollbacks through the website's rating engine, rank roles, season lookups |
+| `src/services/competitiveRating.js` | Match results and rollbacks through the website's rating engine, rank roles, season lookups, the engine's Discord events |
 | `src/services/competitiveEngine.js` | The website's competitive rating engine (its ADR 0020): rates every result, report and rollback; an engine that cannot be reached counts as a transient write error (`EENGINE`), so the pending writes send it again |
-| `src/services/competitiveWhrRunner.js`, `wholeHistoryRating.js` | Whole History Rating of the legacy 1v1 history |
 | `src/services/manualReport.js` | `/report1v1` and `/report2v2`, stored and rated by the engine in one transaction |
-| `src/services/competitiveRating.js` `processRankRoleSyncs` | Recharged RANKED reports are rated by the website (its ADR 0019); the tick gives the players the rank roles the website asks for in `CompetitiveRankRoleSync` |
+| `src/services/competitiveRating.js` `processRankRoleSyncs` | Recharged RANKED reports are rated by the website (its ADR 0019); the engine loop gives the players the rank roles the website asks for in `CompetitiveRankRoleSync` |
 | `src/db/sqlClient.js` | Connection pool, retries of transient errors, circuit breaker |
 | `src/db/connectionHealth.js` | Database reachability from query outcomes (outage start and end) |
 | `src/db/requests.js`, `src/db/errors.js` | Shared request helpers; `RatedMatchStateError` for writes that can never succeed |
-| `src/db/daos` | SQL of the competitive tables, rated matches and WHR |
+| `src/db/daos` | SQL of the competitive reads, the rated matches and the engine's two work tables |
 | `src/utils` | Constants, permissions (staff roles), Discord helpers |
 
 ### Rated queue modules
@@ -65,10 +64,10 @@ Dependencies point one way: `service → interactionRouter → finishedMatch →
 
 | Module | Responsibility |
 | --- | --- |
-| `service.js` | Public API: startup recovery, tick, panel reconcile, stop, reset |
+| `service.js` | Public API: startup recovery, tick, the 5-s engine loop (the engine's events, then its rank role requests), panel reconcile, stop, reset |
 | `interactionRouter.js` | Routes every button and select to its handler under the match lock |
 | `finishedMatch.js` | Rematch and Report Issue buttons of a finished match |
-| `season.js` | Automatic season ending, finalization and activation on the tick |
+| `season.js` | The Discord side of the season steps the website's engine runs: its events in `CompetitiveDiscordEvent` (searches closed, cancelled matches' thread notices, the season start's rank role wipe, the engine's log lines) |
 | `watchdog.js` | Restores missing controls and re-arms lost timers; never moves a match forward |
 | `matchmaking.js` | Search pools, matchmaking, creation of a match |
 | `matchFlow.js` | The match itself: setup, games, completion, cancellation, match timers |
@@ -108,9 +107,8 @@ MSBL has no setup and starts in `awaiting_winner`. The DB row (`RatedMatch.Statu
 - **Database connection.** A fresh login to the external server takes about 2 s and sometimes more than 15 s,
   so the pool waits up to 30 s for a login (`DB_CONNECTION_TIMEOUT_MS`) and keeps idle connections for 10 minutes
   (`DB_POOL_IDLE_TIMEOUT_MS`): the one-minute tick reuses a connection instead of logging in each time.
-- **Database outages in the rated log** (`dbOutage.js`). The tick's background jobs (season check, thread
-  finalization, WHR sync, pending writes) run again every minute, so a lost connection is not logged as their
-  error. An outage that lasts `DB_OUTAGE_WARN_AFTER_MS` (default 5 minutes) gets one `db.unreachable` warning and
+- **Database outages in the rated log** (`dbOutage.js`). The background jobs (the engine loop, thread
+  finalization, pending writes) run again within a minute, so a lost connection is not logged as their error. An outage that lasts `DB_OUTAGE_WARN_AFTER_MS` (default 5 minutes) gets one `db.unreachable` warning and
   one `db.reachable_again` note when queries work again; shorter blips only reach the console. Every other error
   of a background job, and every failure of a player's action, is still logged as an error.
 - The in-memory state (searches, matches, pending writes) is saved to `competitive-rated-runtime.json` in `FUTBOT_RUNTIME_DIR`. It is restored on start:
@@ -119,4 +117,6 @@ MSBL has no setup and starts in `awaiting_winner`. The DB row (`RatedMatch.Statu
 
 ## Competitive DB Operations
 
-Competitive migration/reset scripts live in `scripts/` and are exposed through `package.json` scripts. They operate only on the configured competitive schema and the shared `dbo.Player` identity table. Partition rebuilds, season award rebuilds and late legacy results are the website's (`npm run ops:competitive-rebuild` in its `apps/api`).
+The website's engine owns the competitive data (its ADR 0020): the ratings, the season steps with their rewards and
+awards, the legacy mirror and WHR. Its maintenance commands live in its `apps/api`: `npm run ops:competitive-rebuild`
+(partition rebuilds, season awards, late legacy results) and `npm run ops:whr` (WHR recalculations and status).

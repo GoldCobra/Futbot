@@ -1,13 +1,12 @@
 // The competitive side of futbot's matches. The rating itself is the website's (its ADR 0020): a finished queue match
-// and a rollback go to the website's rating engine (competitiveEngine.js), and futbot keeps the Discord side: rank roles,
-// the season's role wipe, and the reads its threads and matchmaking show.
+// and a rollback go to the website's rating engine (competitiveEngine.js), the season steps run there too, and futbot
+// keeps the Discord side: rank roles, the season's role wipe, the engine's Discord events, and the reads its threads and
+// matchmaking show.
 const CompetitiveRatingDao = require('../db/daos/competitiveRatingDao');
-const CompetitiveWhrSyncDao = require('../db/daos/competitiveWhrSyncDao');
 const CONSTANTS = require('../utils/constants');
 const engine = require('./competitiveEngine');
 
 const dao = new CompetitiveRatingDao();
-const whrSyncDao = new CompetitiveWhrSyncDao();
 const RANK_THRESHOLD_CACHE_MS = 5 * 60_000;
 const LEGACY_RANK_ROLE_IDS = new Set((CONSTANTS.LEGACY_RANK_ROLE_IDS ?? []).map(String));
 // Discord's answers for a user who is not on the server: there is no role to give.
@@ -142,12 +141,12 @@ async function updateOneVOneRankRoles(changes, seasonId, client, guildId) {
     }));
 }
 
-// The rank roles of the players the website rated (Recharged reports, CompetitiveRankRoleSync): the tick works off the
+// The rank roles of the players the website rated (Recharged reports, CompetitiveRankRoleSync): the engine loop works off the
 // website's requests, one per player, with the player's best completed 1v1 rank of the season, as after a match futbot
 // rates itself. A request is deleted, by the Version it was read with, once its role is settled; one of a season no
 // longer open is dropped (the season start wiped the roles). A failed role change keeps its request, which is tried
 // again after a pause per player (1, 5, 15 minutes, then hourly). Three failures in a row end the run, and a run starts
-// no request after 30 s, so it never holds up the season transitions for long.
+// no request after 30 s, so it never holds up the engine's next events for long.
 async function processRankRoleSyncs(client, guildId, { limit = 50, now = Date.now } = {}) {
     const summary = { handled: 0, dropped: 0, failed: 0 };
     if (!client || !guildId) return summary;
@@ -197,15 +196,6 @@ function scheduleOneVOneRankRoleUpdate(changes, seasonId, client, guildId) {
         updateOneVOneRankRoles(changes, seasonId, client, guildId)
             .catch(error => console.warn(`[CompetitiveRating] Rank role update failed: ${error.message}`));
     }, 0).unref?.();
-}
-
-async function recoverPendingCompetitiveWhrSync() {
-    const results = await whrSyncDao.syncPendingCompletedMatches();
-    const failed = results.filter(result => result.syncStatus === 'failed');
-    if (failed.length) {
-        console.warn(`[CompetitiveRating] WHR/TST sync recovery failed for ${failed.length} match(es)`);
-    }
-    return results;
 }
 
 // A finished queue match, rated by the website's engine (which also writes its legacy mirror). Answers futbot's shape,
@@ -297,16 +287,13 @@ async function getSeasonQueueAvailability() {
     return dao.getSeasonQueueAvailability();
 }
 
-async function beginDueSeasonEnding() {
-    return dao.beginDueSeasonEnding();
+// The engine's Discord events (CompetitiveDiscordEvent), oldest first; taking one deletes it.
+async function getPendingDiscordEvents(limit = 50) {
+    return dao.getPendingDiscordEvents(limit);
 }
 
-async function finalizeDueEndingSeason() {
-    return dao.finalizeDueEndingSeason();
-}
-
-async function activateDueSeason() {
-    return dao.activateDueSeason();
+async function takeDiscordEvent(id) {
+    return dao.takeDiscordEvent(id);
 }
 
 module.exports = {
@@ -318,12 +305,10 @@ module.exports = {
     getPlayerRatingForSeason,
     getActiveSeason,
     getSeasonQueueAvailability,
-    beginDueSeasonEnding,
-    finalizeDueEndingSeason,
-    activateDueSeason,
+    getPendingDiscordEvents,
+    takeDiscordEvent,
     getAllRankThresholds,
     getDefaultCompetitiveRating,
-    recoverPendingCompetitiveWhrSync,
     processRankRoleSyncs,
     updateOneVOneRankRoles,
     __private: {

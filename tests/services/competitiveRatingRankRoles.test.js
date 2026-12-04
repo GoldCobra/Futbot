@@ -5,7 +5,6 @@ describe('competitiveRating rank role assignment', () => {
         jest.doMock('../../src/db/daos/competitiveRatingDao', () => jest.fn().mockImplementation(() => ({
             getAllRankThresholds: jest.fn(async () => thresholds)
         })));
-        jest.doMock('../../src/db/daos/competitiveWhrSyncDao', () => jest.fn().mockImplementation(() => ({})));
 
         return require('../../src/services/competitiveRating');
     }
@@ -47,7 +46,6 @@ describe('competitiveRating rank role assignment', () => {
 
     afterEach(() => {
         jest.dontMock('../../src/db/daos/competitiveRatingDao');
-        jest.dontMock('../../src/db/daos/competitiveWhrSyncDao');
     });
 
     it('makes no Discord call when the member already holds exactly the target role', async () => {
@@ -167,7 +165,6 @@ describe('competitiveRating season-start rank role reset', () => {
         jest.doMock('../../src/db/daos/competitiveRatingDao', () => jest.fn().mockImplementation(() => ({
             getAllRankThresholds: jest.fn(async () => thresholds)
         })));
-        jest.doMock('../../src/db/daos/competitiveWhrSyncDao', () => jest.fn().mockImplementation(() => ({})));
 
         return require('../../src/services/competitiveRating');
     }
@@ -208,7 +205,6 @@ describe('competitiveRating season-start rank role reset', () => {
 
     afterEach(() => {
         jest.dontMock('../../src/db/daos/competitiveRatingDao');
-        jest.dontMock('../../src/db/daos/competitiveWhrSyncDao');
     });
 
     it('strips every competitive rank role, Unranked included, in one call per member', async () => {

@@ -1,10 +1,17 @@
-// Automatic season transitions on the tick: ending (searches closed), finalization (running
-// matches cancelled, their threads closed) and activation (competitive rank roles cleared).
+// The Discord side of the season steps. The website's engine runs them (its ADR 0020: ending, finalization with the
+// running matches cancelled, activation) and leaves what futbot has to do in its outbox, CompetitiveDiscordEvent, in
+// the step's own transaction. The engine loop works the events off in Id order, at most once each: an event is taken
+// by deleting it, then handled; a failure is logged, as a lost notice was before.
+// - season_ending: every search closed (their private notices, the panels), logged;
+// - match_cancelled: the season-end notice in the match's thread, through the in-memory cancel funnel when the match
+//   is live here, or from the stored row after a restart;
+// - season_finalized: logged;
+// - season_activated: every competitive rank role wiped, logged;
+// - log_info / log_error: a line of the engine's background jobs (WHR, the mirror fallback, failures).
 const {
-    activateDueSeason,
-    beginDueSeasonEnding,
     clearAllCompetitiveRankRoles,
-    finalizeDueEndingSeason
+    getPendingDiscordEvents,
+    takeDiscordEvent
 } = require('../competitiveRating');
 const {
     BL_X_EMOJI,
@@ -25,6 +32,8 @@ const {
     renderMatchCancelledNoticeMessage
 } = require('./matchFlow');
 const { closeAllSearchesForSeasonEnd } = require('./matchmaking');
+
+const EVENTS_PER_RUN = 50;
 
 function renderSeasonEndCancelMessage() {
     return quoteThreadLines(
@@ -62,89 +71,101 @@ async function finalizeSeasonEndCancelledThread(row, client) {
     });
 }
 
-async function finalizeSeasonEndCancelledMatches(cancelledMatches, client) {
-    const handledRatedMatchIds = new Set();
-    for (const match of [...state.activeMatchesById.values()]) {
-        if (!cancelledMatches.some(row => Number(row.Id) === Number(match.ratedMatchId))) {
-            continue;
-        }
-        handledRatedMatchIds.add(Number(match.ratedMatchId));
-        await cancelInMemoryMatchForSeasonEnd(match, client);
-    }
-
-    for (const row of cancelledMatches) {
-        if (handledRatedMatchIds.has(Number(row.Id))) {
-            continue;
-        }
-        await finalizeSeasonEndCancelledThread(row, client);
+function parseDetail(event) {
+    if (!event.Detail) return {};
+    try {
+        const detail = JSON.parse(event.Detail);
+        return detail && typeof detail === 'object' ? detail : {};
+    } catch {
+        return {};
     }
 }
 
-async function handleAutomaticSeasonTransitions(client) {
-    const result = {
-        endingSeason: null,
-        finalizedSeason: null,
-        activatedSeason: null,
-        removedSearches: 0,
-        cancelledMatches: 0,
-        clearedRankRoles: null
-    };
-
-    if (typeof beginDueSeasonEnding === 'function') {
-        const endingSeason = await beginDueSeasonEnding();
-        if (endingSeason) {
-            result.endingSeason = endingSeason;
-            result.removedSearches = await closeAllSearchesForSeasonEnd(client);
-            logRatedWarn(client, { all: true }, 'season.ending_started', {
-                season: endingSeason.Id,
-                removedSearches: result.removedSearches
-            });
-        }
+async function handleMatchCancelled(event, detail, client) {
+    const live = [...state.activeMatchesById.values()]
+        .find(match => Number(match.ratedMatchId) === Number(event.RatedMatchId));
+    if (live) {
+        await cancelInMemoryMatchForSeasonEnd(live, client);
+        return;
     }
+    await finalizeSeasonEndCancelledThread({
+        Id: event.RatedMatchId,
+        MatchCode: detail.matchCode,
+        GameType: detail.gameCode,
+        ModeCode: detail.mode,
+        MatchNumber: detail.matchNumber,
+        SeasonMatchNumber: detail.seasonMatchNumber,
+        ThreadId: detail.threadId,
+        ThreadUrl: detail.threadUrl
+    }, client);
+}
 
-    if (typeof finalizeDueEndingSeason === 'function') {
-        const finalized = await finalizeDueEndingSeason();
-        if (finalized?.season) {
-            result.finalizedSeason = finalized.season;
-            const cancelledMatches = finalized.cancelledMatches ?? [];
-            result.cancelledMatches = cancelledMatches.length;
-            await finalizeSeasonEndCancelledMatches(cancelledMatches, client);
+async function handleSeasonActivated(event, client) {
+    logRatedInfo(client, { all: true }, 'season.activated', { season: event.SeasonId });
+    // Best effort: the season is active in the DB already, so a Discord failure is logged, not retried.
+    const cleared = await clearAllCompetitiveRankRoles(client, CONSTANTS.GUILD_ID)
+        .catch(error => {
+            logRatedError(client, { all: true }, 'season.rank_roles_clear_failed', error);
+            return null;
+        });
+    if (cleared) {
+        logRatedWarn(client, { all: true }, 'season.rank_roles_cleared', {
+            season: event.SeasonId,
+            members: cleared.members,
+            roles: cleared.rolesRemoved,
+            failed: cleared.failed
+        });
+    }
+}
+
+async function handleDiscordEvent(event, client) {
+    const detail = parseDetail(event);
+    switch (event.Kind) {
+        case 'season_ending': {
+            const removedSearches = await closeAllSearchesForSeasonEnd(client);
+            logRatedWarn(client, { all: true }, 'season.ending_started', { season: event.SeasonId, removedSearches });
+            return;
+        }
+        case 'match_cancelled':
+            await handleMatchCancelled(event, detail, client);
+            return;
+        case 'season_finalized':
             logRatedWarn(client, { all: true }, 'season.finalized', {
-                season: finalized.season.Id,
-                cancelledMatches: result.cancelledMatches
+                season: event.SeasonId,
+                cancelledMatches: detail.cancelledMatches ?? 0
             });
+            return;
+        case 'season_activated':
+            await handleSeasonActivated(event, client);
+            return;
+        case 'log_info':
+            logRatedInfo(client, { all: true }, detail.event ?? 'engine.info', detail.details ?? {});
+            return;
+        case 'log_error':
+            logRatedError(client, { all: true }, detail.event ?? 'engine.error', detail.error ?? 'Unknown engine failure');
+            return;
+        default:
+            console.warn(`[RatedQueue] Unknown engine event ${event.Kind} (${event.Id}) dropped`);
+    }
+}
+
+// One pass over the engine's events, oldest first. Answers how many were handled and how many failed.
+async function processDiscordEvents(client, { limit = EVENTS_PER_RUN } = {}) {
+    const summary = { handled: 0, failed: 0 };
+    const events = await getPendingDiscordEvents(limit);
+    for (const event of events) {
+        if (!(await takeDiscordEvent(event.Id))) continue;
+        try {
+            await handleDiscordEvent(event, client);
+            summary.handled += 1;
+        } catch (error) {
+            summary.failed += 1;
+            logRatedError(client, { all: true }, 'engine_event.failed', error, { kind: event.Kind, event: event.Id });
         }
     }
-
-    if (typeof activateDueSeason === 'function') {
-        const activatedSeason = await activateDueSeason();
-        if (activatedSeason) {
-            result.activatedSeason = activatedSeason;
-            logRatedInfo(client, { all: true }, 'season.activated', {
-                season: activatedSeason.Id
-            });
-
-            // Best-effort: the season is already active in the DB, so a Discord failure here must
-            // not fail the transition. It is logged instead and retried on the next activation.
-            result.clearedRankRoles = await clearAllCompetitiveRankRoles(client, CONSTANTS.GUILD_ID)
-                .catch(error => {
-                    logRatedError(client, { all: true }, 'season.rank_roles_clear_failed', error);
-                    return null;
-                });
-            if (result.clearedRankRoles) {
-                logRatedWarn(client, { all: true }, 'season.rank_roles_cleared', {
-                    season: activatedSeason.Id,
-                    members: result.clearedRankRoles.members,
-                    roles: result.clearedRankRoles.rolesRemoved,
-                    failed: result.clearedRankRoles.failed
-                });
-            }
-        }
-    }
-
-    return result;
+    return summary;
 }
 
 module.exports = {
-    handleAutomaticSeasonTransitions
+    processDiscordEvents
 };

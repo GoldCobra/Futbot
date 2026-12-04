@@ -1,7 +1,7 @@
-// The rated queue's tick: the season transitions, then the rank roles the website asked for when it rated Recharged
-// reports (CompetitiveRankRoleSync), detached, then the rest of the tick; the start-up does the same once. Both run in
-// one line, and a tick never waits for a rank role run. A failed step is logged like any other background job and the
-// tick goes on.
+// The rated queue's engine loop and tick: the website's engine runs the season steps and leaves futbot's Discord work
+// in CompetitiveDiscordEvent and CompetitiveRankRoleSync (its ADR 0020). One engine run works off the events, then the
+// rank role requests; runs never overlap, and the tick never runs or waits for one. The start-up works the events off
+// once before the panels. A failed step is logged like any other background job.
 const mockCalls = [];
 const mockLogRatedError = jest.fn();
 
@@ -17,34 +17,23 @@ jest.mock('../../src/services/competitiveRating', () => ({
     getActiveSeason: jest.fn(async () => null),
     getDefaultCompetitiveRating: jest.fn(async () => 500),
     getSeasonQueueAvailability: jest.fn(async () => ({ canQueue: false, status: 'unavailable' })),
-    recoverPendingCompetitiveWhrSync: jest.fn(async () => {
-        mockCalls.push('whr-sync');
-        return [];
-    }),
+    clearAllCompetitiveRankRoles: jest.fn(async () => ({ members: 0, rolesRemoved: 0, failed: 0 })),
     processRankRoleSyncs: jest.fn(async () => {
         mockCalls.push('rank-roles');
         return { handled: 0, dropped: 0 };
     }),
-    beginDueSeasonEnding: jest.fn(async () => {
-        mockCalls.push('season-ending');
-        return null;
+    getPendingDiscordEvents: jest.fn(async () => {
+        mockCalls.push('events');
+        return [];
     }),
-    finalizeDueEndingSeason: jest.fn(async () => {
-        mockCalls.push('season-finalize');
-        return null;
-    }),
-    activateDueSeason: jest.fn(async () => {
-        mockCalls.push('season-activate');
-        return null;
-    })
-}));
-
-jest.mock('../../src/services/competitiveWhrRunner', () => ({
-    runPendingCompetitiveWhrRunner: jest.fn(async () => ({ games: [] }))
+    takeDiscordEvent: jest.fn(async () => true)
 }));
 
 jest.mock('../../src/db/daos/ratedMatchDao', () => jest.fn().mockImplementation(() => ({
-    getPendingCompletedThreadFinalizations: jest.fn(async () => []),
+    getPendingCompletedThreadFinalizations: jest.fn(async () => {
+        mockCalls.push('thread-finalizations');
+        return [];
+    }),
     markThreadFinalizationSucceeded: jest.fn(async () => {}),
     markThreadFinalizationFailed: jest.fn(async () => {}),
     cancelMatch: jest.fn(async () => {})
@@ -62,7 +51,7 @@ const competitiveRatedQueue = require('../../src/services/competitiveRatedQueue'
 const { CONFIG } = require('../../src/services/competitiveRatedQueue/constants');
 const CONSTANTS = require('../../src/utils/constants');
 
-describe('the rated queue tick', () => {
+describe('the rated queue engine loop and tick', () => {
     const client = {
         channels: { fetch: jest.fn(async () => null) },
         guilds: { fetch: jest.fn(async () => null) }
@@ -81,62 +70,49 @@ describe('the rated queue tick', () => {
         competitiveRatedQueue.__resetState();
     });
 
-    const settle = () => competitiveRatedQueue.__seasonWorkForTests();
+    it('an engine run works off the events first, then the requested rank roles', async () => {
+        await competitiveRatedQueue.__runEngineWorkForTests(client);
 
-    it('runs the season transitions first, then the requested rank roles detached from the rest of the tick', async () => {
-        await competitiveRatedQueue.__tickForTests(client);
-        await settle();
-
-        expect(mockCalls.slice(0, 3)).toEqual(['season-ending', 'season-finalize', 'season-activate']);
-        expect(mockCalls).toEqual(expect.arrayContaining(['rank-roles', 'whr-sync']));
+        expect(mockCalls).toEqual(['events', 'rank-roles']);
         const { processRankRoleSyncs } = require('../../src/services/competitiveRating');
         expect(processRankRoleSyncs).toHaveBeenCalledWith(client, CONSTANTS.GUILD_ID);
     });
 
-    it('never waits for Discord: a slow rank role run does not hold up the tick', async () => {
-        const { processRankRoleSyncs } = require('../../src/services/competitiveRating');
-        let finish;
-        processRankRoleSyncs.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-
+    it('the tick no longer runs the season steps or the rank roles', async () => {
         await competitiveRatedQueue.__tickForTests(client);
 
-        expect(mockCalls).toContain('whr-sync');
-        finish({ handled: 0, dropped: 0 });
-        await settle();
+        expect(mockCalls).toContain('thread-finalizations');
+        expect(mockCalls).not.toContain('events');
+        expect(mockCalls).not.toContain('rank-roles');
     });
 
-    it('a tick during a rank role run does not wait for it: its season transitions follow that run, once', async () => {
+    it('runs never overlap: a run in flight is joined', async () => {
         const { processRankRoleSyncs } = require('../../src/services/competitiveRating');
         let finish;
         processRankRoleSyncs.mockImplementationOnce(() => new Promise(resolve => {
             mockCalls.push('rank-roles:start');
-            finish = () => { mockCalls.push('rank-roles:end'); resolve({ handled: 1, dropped: 0, failed: 0 }); };
+            finish = () => resolve({ handled: 0, dropped: 0 });
         }));
 
-        await competitiveRatedQueue.__tickForTests(client);
-        mockCalls.length = 0;
-        await competitiveRatedQueue.__tickForTests(client);
-        expect(mockCalls).toContain('whr-sync');
-        expect(mockCalls).not.toContain('season-ending');
-        await competitiveRatedQueue.__tickForTests(client);
+        const first = competitiveRatedQueue.__runEngineWorkForTests(client);
+        const second = competitiveRatedQueue.__runEngineWorkForTests(client);
+        await new Promise(resolve => setImmediate(resolve));
         finish();
-        await settle();
+        await Promise.all([first, second]);
 
-        expect(mockCalls.indexOf('rank-roles:end')).toBeLessThan(mockCalls.indexOf('season-ending'));
-        expect(mockCalls.filter(call => call === 'season-ending')).toHaveLength(1);
-        expect(mockCalls.filter(call => call === 'rank-roles')).toHaveLength(1);
+        expect(mockCalls.filter(call => call === 'events')).toHaveLength(1);
+        expect(mockCalls.filter(call => call === 'rank-roles:start')).toHaveLength(1);
     });
 
-    it('logs failed season transitions and still finishes the tick', async () => {
-        const { beginDueSeasonEnding } = require('../../src/services/competitiveRating');
-        const error = new Error('Invalid column name');
-        beginDueSeasonEnding.mockRejectedValueOnce(error);
+    it('logs failed events and still runs the rank roles', async () => {
+        const { getPendingDiscordEvents } = require('../../src/services/competitiveRating');
+        const error = new Error('Invalid object name');
+        getPendingDiscordEvents.mockRejectedValueOnce(error);
 
-        await competitiveRatedQueue.__tickForTests(client);
-        await settle();
+        await competitiveRatedQueue.__runEngineWorkForTests(client);
 
-        expect(mockLogRatedError).toHaveBeenCalledWith(client, { all: true }, 'season.transition_failed', error);
-        expect(mockCalls).toEqual(expect.arrayContaining(['rank-roles', 'whr-sync']));
+        expect(mockLogRatedError).toHaveBeenCalledWith(client, { all: true }, 'engine_events.failed', error);
+        expect(mockCalls).toContain('rank-roles');
     });
 
     it('logs a failed rank role run', async () => {
@@ -144,21 +120,26 @@ describe('the rated queue tick', () => {
         const error = new Error('Invalid object name');
         processRankRoleSyncs.mockRejectedValueOnce(error);
 
-        await competitiveRatedQueue.__tickForTests(client);
-        await settle();
+        await competitiveRatedQueue.__runEngineWorkForTests(client);
 
         expect(mockLogRatedError).toHaveBeenCalledWith(client, { all: true }, 'rank_roles.sync_failed', error);
-        expect(mockCalls).toContain('whr-sync');
     });
 
-    it('runs the season transitions and the requested rank roles once at start-up', async () => {
+    it('the start-up works the events off once before the panels; the loop runs every 5 s', async () => {
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
         // The start-up log cleanup finds no log threads in this client; that is not what this test is about.
         jest.spyOn(console, 'error').mockImplementation(() => {});
-        await competitiveRatedQueue.ensureCompetitiveRatedQueue(client);
-        await settle();
+        try {
+            await competitiveRatedQueue.ensureCompetitiveRatedQueue(client);
+            expect(mockCalls[0]).toBe('events');
 
-        expect(mockCalls.slice(0, 4)).toEqual(['season-ending', 'season-finalize', 'season-activate', 'rank-roles']);
-        await competitiveRatedQueue.stopCompetitiveRatedQueue();
-        jest.restoreAllMocks();
+            const before = mockCalls.filter(call => call === 'events').length;
+            await jest.advanceTimersByTimeAsync(5_000);
+            expect(mockCalls.filter(call => call === 'events').length).toBe(before + 1);
+            await competitiveRatedQueue.stopCompetitiveRatedQueue();
+        } finally {
+            jest.useRealTimers();
+            jest.restoreAllMocks();
+        }
     });
 });

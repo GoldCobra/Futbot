@@ -95,11 +95,6 @@ const mockGetSeasonQueueAvailability = jest.fn(async () => ({
     status: 'active',
     message: null
 }));
-const mockRunPendingCompetitiveWhrRunner = jest.fn(async () => ({
-    status: 'idle',
-    partitions: [],
-    updatedRows: 0
-}));
 const mockExecuteQuery = jest.fn(async (query, params = {}) => {
     const sql = String(query);
     if (sql.includes('COUNT(*) AS QueueCount')) {
@@ -176,15 +171,10 @@ jest.mock('../../src/services/competitiveRating', () => ({
     getActiveSeason: (...args) => mockGetActiveSeason(...args),
     getDefaultCompetitiveRating: (...args) => mockGetDefaultCompetitiveRating(...args),
     getSeasonQueueAvailability: (...args) => mockGetSeasonQueueAvailability(...args),
-    recoverPendingCompetitiveWhrSync: jest.fn(async () => []),
     processRankRoleSyncs: jest.fn(async () => ({ handled: 0, dropped: 0 })),
-    beginDueSeasonEnding: jest.fn(async () => null),
-    finalizeDueEndingSeason: jest.fn(async () => null),
-    activateDueSeason: jest.fn(async () => null)
-}));
-
-jest.mock('../../src/services/competitiveWhrRunner', () => ({
-    runPendingCompetitiveWhrRunner: (...args) => mockRunPendingCompetitiveWhrRunner(...args)
+    getPendingDiscordEvents: jest.fn(async () => []),
+    takeDiscordEvent: jest.fn(async () => true),
+    clearAllCompetitiveRankRoles: jest.fn(async () => ({ members: 0, rolesRemoved: 0, failed: 0 }))
 }));
 
 jest.mock('../../src/db/daos/ratedMatchDao', () => jest.fn().mockImplementation(() => mockRatedMatchDao));
@@ -889,7 +879,6 @@ describe('competitiveRatedQueue', () => {
             status: 'active',
             message: null
         });
-        mockRunPendingCompetitiveWhrRunner.mockClear();
         mockRatedMatchDao.createMatchHeader.mockClear();
         mockRatedMatchDao.activateMatch.mockClear();
         mockRatedMatchDao.cancelMatchById.mockClear();
@@ -958,7 +947,6 @@ describe('competitiveRatedQueue', () => {
         await competitiveRatedQueue.ensureCompetitiveRatedQueue(client);
         competitiveRatedQueue.__resetState();
 
-        expect(mockRunPendingCompetitiveWhrRunner).toHaveBeenCalledTimes(1);
         expect(channel.send).not.toHaveBeenCalled();
         const botOverwrite = channel.permissionOverwrites.edit.mock.calls
             .find(([target]) => target === 'bot-user');
@@ -6024,34 +6012,35 @@ describe('competitiveRatedQueue tick and database outages', () => {
 
     afterEach(() => {
         competitiveRatedQueue.__resetState();
-        competitiveRating.beginDueSeasonEnding.mockReset();
-        competitiveRating.beginDueSeasonEnding.mockResolvedValue(null);
+        competitiveRating.getPendingDiscordEvents.mockReset();
+        competitiveRating.getPendingDiscordEvents.mockResolvedValue([]);
         console.warn.mockRestore();
     });
 
     it('logs no error for a background job that lost the database connection', async () => {
         const { client, logThreads } = createMatchClientMock();
-        competitiveRating.beginDueSeasonEnding.mockRejectedValueOnce(connectionError());
+        competitiveRating.getPendingDiscordEvents.mockRejectedValueOnce(connectionError());
         mockRatedMatchDao.getPendingCompletedThreadFinalizations.mockRejectedValueOnce(connectionError());
 
+        await competitiveRatedQueue.__runEngineWorkForTests(client);
         await competitiveRatedQueue.__tickForTests(client);
         await flushRuntimeLogs();
 
         const lines = Object.values(RATED_LOG_THREAD_IDS).flatMap(threadId => getLogContents(logThreads, threadId));
         expect(lines.filter(line => line.includes('[ERROR]'))).toEqual([]);
-        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('season.transition_failed: database unreachable'));
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('engine_events.failed: database unreachable'));
         expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('thread.finalize_recovery_failed: database unreachable'));
     });
 
     it('still logs any other background job failure as an error', async () => {
         const { client, logThreads } = createMatchClientMock();
-        competitiveRating.beginDueSeasonEnding.mockRejectedValueOnce(new Error('Invalid object name CompetitiveSeason'));
+        competitiveRating.getPendingDiscordEvents.mockRejectedValueOnce(new Error('Invalid object name CompetitiveDiscordEvent'));
 
-        await competitiveRatedQueue.__tickForTests(client);
+        await competitiveRatedQueue.__runEngineWorkForTests(client);
         await flushRuntimeLogs();
 
         const lines = getLogContents(logThreads, RATED_LOG_THREAD_IDS.MSC_1V1);
-        expect(lines.some(line => line.includes('[ERROR]') && line.includes('season.transition_failed')
-            && line.includes('Invalid object name CompetitiveSeason'))).toBe(true);
+        expect(lines.some(line => line.includes('[ERROR]') && line.includes('engine_events.failed')
+            && line.includes('Invalid object name CompetitiveDiscordEvent'))).toBe(true);
     });
 });

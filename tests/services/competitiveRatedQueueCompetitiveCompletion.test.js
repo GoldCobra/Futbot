@@ -7,11 +7,6 @@ const mockRecordCompetitiveResult = jest.fn();
 const mockGetPlayerRating = jest.fn(async () => null);
 const mockGetActiveSeason = jest.fn(async () => ({ Id: 2, DisplayName: 'Burst Season 2026' }));
 const mockGetDefaultCompetitiveRating = jest.fn(async () => 500);
-const mockRunPendingCompetitiveWhrRunner = jest.fn(async () => ({
-    status: 'idle',
-    partitions: [],
-    updatedRows: 0
-}));
 const mockRatedMatchDao = {
     createMatchHeader: jest.fn(async () => ({ id: 101, matchNumber: 1, seasonMatchNumber: 1 })),
     activateMatch: jest.fn(async ({ participants }) => participants.map((participant, index) => ({
@@ -40,10 +35,6 @@ jest.mock('../../src/services/competitiveRating', () => ({
     getPlayerRating: (...args) => mockGetPlayerRating(...args),
     getActiveSeason: (...args) => mockGetActiveSeason(...args),
     getDefaultCompetitiveRating: (...args) => mockGetDefaultCompetitiveRating(...args)
-}));
-
-jest.mock('../../src/services/competitiveWhrRunner', () => ({
-    runPendingCompetitiveWhrRunner: (...args) => mockRunPendingCompetitiveWhrRunner(...args)
 }));
 
 jest.mock('../../src/db/daos/ratedMatchDao', () => jest.fn().mockImplementation(() => mockRatedMatchDao));
@@ -304,7 +295,6 @@ describe('competitiveRatedQueue competitive completion flow', () => {
         mockGetPlayerRating.mockClear();
         mockGetActiveSeason.mockClear();
         mockGetDefaultCompetitiveRating.mockClear();
-        mockRunPendingCompetitiveWhrRunner.mockClear();
         mockRatedMatchDao.createMatchHeader.mockClear();
         mockRatedMatchDao.activateMatch.mockClear();
         mockRatedMatchDao.cancelMatchById.mockClear();

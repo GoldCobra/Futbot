@@ -11,7 +11,6 @@ const mockDao = {
 };
 
 jest.mock('../../src/db/daos/competitiveRatingDao', () => jest.fn().mockImplementation(() => mockDao));
-jest.mock('../../src/db/daos/competitiveWhrSyncDao', () => jest.fn().mockImplementation(() => ({})));
 
 const { processRankRoleSyncs, __private } = require('../../src/services/competitiveRating');
 
