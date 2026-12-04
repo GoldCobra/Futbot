@@ -44,6 +44,37 @@ class ExternalMatchReportDao {
         return result.recordset;
     }
 
+    // The fast loop's look, about once a second, so it stays cheap at any table size: the highest
+    // report id (the primary key's last row) and the pending live reports above `afterId` (a range of
+    // the primary key) whose two players have profiles; the others are the minute tick's.
+    async getNewRechargedReports({ afterId, limit }) {
+        const result = await executeQuery(
+            `SELECT ISNULL(MAX(Id), 0) AS MaxId FROM ${T.report};
+             SELECT TOP (@limit)
+                    report.Id,
+                    report.ExternalMatchId,
+                    report.Player1DiscordId,
+                    report.Player1Score,
+                    report.Player2DiscordId,
+                    report.Player2Score,
+                    report.PlayedAtUtc,
+                    report.ReceivedAtUtc,
+                    player1.ID AS Player1Id,
+                    player2.ID AS Player2Id
+             FROM ${T.report} report
+             INNER JOIN dbo.Player player1 ON player1.DiscordID = report.Player1DiscordId
+             INNER JOIN dbo.Player player2 ON player2.DiscordID = report.Player2DiscordId
+             WHERE report.Id > @afterId
+               AND report.Source = 'recharged'
+               AND report.Environment = 'live'
+               AND report.Status = 'pending'
+             ORDER BY report.Id ASC`,
+            { afterId, limit }
+        );
+        const [maxRows = [], reports = []] = result.recordsets ?? [];
+        return { maxId: Number(maxRows[0]?.MaxId ?? 0), reports };
+    }
+
     // The season whose time span holds the moment a match was played, whatever its lifecycle state.
     async getSeasonAt(playedAtUtc) {
         const result = await executeQuery(

@@ -1,6 +1,11 @@
 const { recoverPendingCompetitiveWhrSync } = require('../competitiveRating');
 const { runPendingCompetitiveWhrRunner } = require('../competitiveWhrRunner');
-const { processPendingRechargedReports } = require('../rechargedReports');
+const {
+    processPendingRechargedReports,
+    runRechargedExclusive,
+    startRechargedReportLoop,
+    stopRechargedReportLoop
+} = require('../rechargedReports');
 const RatedMatchDao = require('../../db/daos/ratedMatchDao');
 const ratedMatchDao = new RatedMatchDao();
 const { CANCELLED_THREAD_PREFIX, CONFIG } = require('./constants');
@@ -246,16 +251,29 @@ function scheduleCompetitiveWhrRunner(client, failureEvent) {
     return competitiveWhrRunInFlight;
 }
 
-// Recharged RANKED reports (services/rechargedReports.js) run on the tick right after the season
-// transitions: a report is rated into the season it was played in, and the tick never finalizes a
-// season while a report is being rated. A report that fails is logged here once.
+// Recharged RANKED reports (services/rechargedReports.js): a fast loop rates a new report about a
+// second after it arrives; the tick rates whatever is still pending right after its season
+// transitions, both under the reports' lock, so no season is finalized while a report is being rated.
+// A report that fails is logged here once.
+function logRechargedReportFailure(client, report, error) {
+    logRatedError(client, { all: true }, 'recharged.report_failed', error, {
+        report: report.Id,
+        matchId: report.ExternalMatchId
+    });
+}
+
 async function runPendingRechargedReports(client) {
     return processPendingRechargedReports({
         client,
-        onReportFailed: (report, error) => logRatedError(client, { all: true }, 'recharged.report_failed', error, {
-            report: report.Id,
-            matchId: report.ExternalMatchId
-        })
+        onReportFailed: (report, error) => logRechargedReportFailure(client, report, error)
+    });
+}
+
+function startRechargedReports(client) {
+    startRechargedReportLoop({
+        client,
+        onReportFailed: (report, error) => logRechargedReportFailure(client, report, error),
+        onRunFailed: error => logBackgroundJobError(client, 'recharged.fast_loop_failed', error)
     });
 }
 
@@ -277,11 +295,13 @@ function pruneReportableMatches(now) {
 async function tick(client) {
     const now = Date.now();
     pruneReportableMatches(now);
-    await handleAutomaticSeasonTransitions(client).catch(error => {
-        logBackgroundJobError(client, 'season.transition_failed', error);
-    });
-    await runPendingRechargedReports(client).catch(error => {
-        logBackgroundJobError(client, 'recharged.reports_failed', error);
+    await runRechargedExclusive(async () => {
+        await handleAutomaticSeasonTransitions(client).catch(error => {
+            logBackgroundJobError(client, 'season.transition_failed', error);
+        });
+        await runPendingRechargedReports(client).catch(error => {
+            logBackgroundJobError(client, 'recharged.reports_failed', error);
+        });
     });
 
     const searches = [...state.activeSearchesById.values()];
@@ -409,6 +429,8 @@ async function ensureCompetitiveRatedQueue(client) {
         console.error(`[RatedQueue] Pending Competitive DB op recovery failed: ${err.message}`);
         logBackgroundJobError(client, 'competitive_db.pending_recovery_initial_failed', err);
     }
+    // After the start-up season transitions, so the loop never runs beside them.
+    startRechargedReports(client);
 }
 
 // Staff escape hatch (/ratedreset): drops every search and live match from memory, including
@@ -417,6 +439,7 @@ async function ensureCompetitiveRatedQueue(client) {
 // Shutdown (SIGTERM from docker compose): stops the queue's timers, sends buffered log lines and
 // saves the runtime state one last time, so the restarted bot resumes from the latest state.
 async function stopCompetitiveRatedQueue() {
+    stopRechargedReportLoop();
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
@@ -484,6 +507,7 @@ async function resetCompetitiveRatedQueue(client) {
 }
 
 function __resetState() {
+    stopRechargedReportLoop();
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
