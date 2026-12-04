@@ -238,9 +238,12 @@ function isDatabaseTrouble(error) {
 
 // One run: the pending reports, oldest played first, each under the lock. Database trouble ends the
 // run (the next one starts over); any other failure only holds back that report for a while, and a
-// report whose season waits is looked at again after WAITING_RECHECK_MS (and logged once).
-async function rateRechargedReports({ client = null, now = Date.now(), onReportFailed = null } = {}) {
-    const heldBack = [...heldBackByReportId.values()].filter(entry => entry.retryAt > now).length;
+// report whose season waits is looked at again after WAITING_RECHECK_MS (and logged once). The clock is
+// read per report, as a report may wait for the lock (`now` pins it, for tests). `shouldStop` ends the
+// run after the current report: the loop was stopped.
+async function rateRechargedReports({ client = null, now = null, onReportFailed = null, shouldStop = () => false } = {}) {
+    const clock = () => now ?? Date.now();
+    const heldBack = [...heldBackByReportId.values()].filter(entry => entry.retryAt > clock()).length;
     const reports = await reportDao.getPendingRechargedReports({
         limit: REPORTS_PER_RUN + heldBack,
         missingProfileGraceMinutes: MISSING_PROFILE_GRACE_MINUTES
@@ -249,9 +252,9 @@ async function rateRechargedReports({ client = null, now = Date.now(), onReportF
     const summary = { rated: 0, rejected: 0, waiting: 0, failed: 0, deferred: 0 };
     let attempted = 0;
     for (const report of reports) {
-        if (attempted >= REPORTS_PER_RUN) break;
+        if (attempted >= REPORTS_PER_RUN || shouldStop()) break;
         const held = heldBackByReportId.get(report.Id);
-        if (held && held.retryAt > now) {
+        if (held && held.retryAt > clock()) {
             summary.deferred += 1;
             continue;
         }
@@ -260,7 +263,7 @@ async function rateRechargedReports({ client = null, now = Date.now(), onReportF
             const outcome = await runRechargedExclusive(() => processRechargedReport(report, { client }));
             summary[outcome.status] += 1;
             if (outcome.status === 'waiting') {
-                heldBackByReportId.set(report.Id, { failures: held?.failures ?? 0, waiting: true, retryAt: now + WAITING_RECHECK_MS });
+                heldBackByReportId.set(report.Id, { failures: held?.failures ?? 0, waiting: true, retryAt: clock() + WAITING_RECHECK_MS });
                 if (!held?.waiting) console.log(describeOutcome(report, outcome));
                 continue;
             }
@@ -269,7 +272,7 @@ async function rateRechargedReports({ client = null, now = Date.now(), onReportF
         } catch (error) {
             if (isDatabaseTrouble(error)) throw error;
             summary.failed += 1;
-            recordFailure(report, error, now, onReportFailed);
+            recordFailure(report, error, clock(), onReportFailed);
         }
     }
     return summary;
@@ -289,8 +292,10 @@ function scheduleBeat(generation, delayMs) {
     if (!loop.started || generation !== loop.generation) return;
     loop.timer = setTimeout(() => {
         loop.timer = null;
-        loop.running = beat(generation).finally(() => {
-            loop.running = null;
+        const run = beat(generation);
+        loop.running = run;
+        run.finally(() => {
+            if (loop.running === run) loop.running = null;
         });
     }, delayMs);
     loop.timer.unref?.();
@@ -302,7 +307,7 @@ async function beat(generation) {
     const { client = null, onReportFailed = null, onRunFailed = null } = loop.options;
     let delayMs = LOOP_INTERVAL_MS;
     try {
-        await rateRechargedReports({ client, onReportFailed });
+        await rateRechargedReports({ client, onReportFailed, shouldStop: () => generation !== loop.generation });
         loop.failures = 0;
     } catch (error) {
         loop.failures += 1;
@@ -330,8 +335,8 @@ function startRechargedReportLoop({ client = null, onReportFailed = null, onRunF
     return true;
 }
 
-// Stops the loop; the answer settles once a run in progress has finished (shutdown waits for it before
-// it closes the database pool).
+// Stops the loop; the answer settles once a run in progress has finished, which ends after its current
+// report (shutdown waits for it, a few seconds at most, before it closes the database pool).
 function stopRechargedReportLoop() {
     loop.started = false;
     loop.generation += 1;

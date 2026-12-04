@@ -528,6 +528,29 @@ describe('the loop', () => {
         }
     });
 
+    it('ends a run after its current report once the loop is stopped', async () => {
+        jest.useFakeTimers();
+        try {
+            addReport();
+            addReport({ Id: 8, ExternalMatchId: 'wfc-2026-12-03-000008', PlayedAtUtc: new Date(PLAYED_AT.getTime() + 1000) });
+            const reports = load();
+            let stop;
+            const findMatch = mockReportDao.getRatedMatchByCode.getMockImplementation();
+            mockReportDao.getRatedMatchByCode.mockImplementation(async matchCode => {
+                if (matchCode === 'recharged:7') stop = reports.stopRechargedReportLoop();
+                return findMatch(matchCode);
+            });
+
+            reports.startRechargedReportLoop({});
+            await jest.advanceTimersByTimeAsync(0);
+            await stop;
+            expect(store.reports.get(7).Status).toBe('rated');
+            expect(store.reports.get(8).Status).toBe('pending');
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
     it('waits longer after a failed run and reports the first failure of a streak only', async () => {
         jest.useFakeTimers();
         try {

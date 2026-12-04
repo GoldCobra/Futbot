@@ -417,8 +417,12 @@ async function ensureCompetitiveRatedQueue(client) {
 // the dropped matches are cancelled ('staff_reset') so they do not stay active until season end.
 // Shutdown (SIGTERM from docker compose): stops the queue's timers, sends buffered log lines and
 // saves the runtime state one last time, so the restarted bot resumes from the latest state.
+// The Recharged reports' run in progress ends after its current report; shutdown saves the queue's
+// state first and then gives that report RECHARGED_STOP_WAIT_MS at most, within its own 10 s limit.
+const RECHARGED_STOP_WAIT_MS = 5000;
+
 async function stopCompetitiveRatedQueue() {
-    await stopRechargedReportLoop();
+    const rechargedStopped = stopRechargedReportLoop();
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
@@ -428,6 +432,15 @@ async function stopCompetitiveRatedQueue() {
     await flushRuntimeLogs().catch(() => {});
     clearRuntimeLogTimers();
     await flushRuntimeStatePersist('shutdown');
+    let waitTimer = null;
+    await Promise.race([
+        rechargedStopped,
+        new Promise(resolve => {
+            waitTimer = setTimeout(resolve, RECHARGED_STOP_WAIT_MS);
+            waitTimer.unref?.();
+        })
+    ]);
+    clearTimeout(waitTimer);
 }
 
 async function resetCompetitiveRatedQueue(client) {

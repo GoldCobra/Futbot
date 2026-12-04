@@ -144,4 +144,20 @@ describe('the rated queue tick and the Recharged reports', () => {
         expect(mockStopRechargedReportLoop).toHaveBeenCalled();
         jest.restoreAllMocks();
     });
+
+    it('shuts down within five seconds even while a Recharged report is still being rated', async () => {
+        jest.useFakeTimers();
+        try {
+            mockStopRechargedReportLoop.mockReturnValueOnce(new Promise(() => {}));
+            let stopped = false;
+            const stopping = competitiveRatedQueue.stopCompetitiveRatedQueue().then(() => { stopped = true; });
+            await jest.advanceTimersByTimeAsync(4_999);
+            expect(stopped).toBe(false);
+            await jest.advanceTimersByTimeAsync(1);
+            await stopping;
+            expect(stopped).toBe(true);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
 });
