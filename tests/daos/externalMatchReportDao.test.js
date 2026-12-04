@@ -36,28 +36,6 @@ describe('ExternalMatchReportDao', () => {
         expect(params).toEqual({ limit: 50, graceMinutes: 1440 });
     });
 
-    it('looks for new reports with one cheap batch: the highest id and the pending ones above the floor', async () => {
-        mockExecuteQuery.mockResolvedValueOnce({
-            recordsets: [[{ MaxId: 812 }], [{ Id: 810, Player1Id: 223, Player2Id: 2441 }]]
-        });
-
-        await expect(dao.getNewRechargedReports({ afterId: 712, limit: 50 })).resolves.toEqual({
-            maxId: 812,
-            reports: [{ Id: 810, Player1Id: 223, Player2Id: 2441 }]
-        });
-        const [query, params] = mockExecuteQuery.mock.calls[0];
-        const text = compact(query);
-        expect(text).toContain('SELECT ISNULL(MAX(Id), 0) AS MaxId FROM [rocci121_toby].[ExternalMatchReport];');
-        expect(text).toContain('INNER JOIN dbo.Player player1 ON player1.DiscordID = report.Player1DiscordId');
-        expect(text).toContain('INNER JOIN dbo.Player player2 ON player2.DiscordID = report.Player2DiscordId');
-        expect(text).toContain("WHERE report.Id > @afterId AND report.Source = 'recharged' AND report.Environment = 'live' AND report.Status = 'pending'");
-        expect(text).toContain('ORDER BY report.Id ASC');
-        expect(params).toEqual({ afterId: 712, limit: 50 });
-
-        mockExecuteQuery.mockResolvedValueOnce({ recordsets: [[{ MaxId: 0 }], []] });
-        await expect(dao.getNewRechargedReports({ afterId: 0, limit: 50 })).resolves.toEqual({ maxId: 0, reports: [] });
-    });
-
     it('finds the season whose span holds the time a match was played', async () => {
         const playedAtUtc = new Date('2026-12-03T18:04:11Z');
         mockExecuteQuery.mockResolvedValueOnce({ recordset: [{ Id: 4, LifecycleStatus: 'active' }] });

@@ -1,11 +1,6 @@
 const { recoverPendingCompetitiveWhrSync } = require('../competitiveRating');
 const { runPendingCompetitiveWhrRunner } = require('../competitiveWhrRunner');
-const {
-    processPendingRechargedReports,
-    runRechargedExclusive,
-    startRechargedReportLoop,
-    stopRechargedReportLoop
-} = require('../rechargedReports');
+const { runRechargedExclusive, startRechargedReportLoop, stopRechargedReportLoop } = require('../rechargedReports');
 const RatedMatchDao = require('../../db/daos/ratedMatchDao');
 const ratedMatchDao = new RatedMatchDao();
 const { CANCELLED_THREAD_PREFIX, CONFIG } = require('./constants');
@@ -251,29 +246,18 @@ function scheduleCompetitiveWhrRunner(client, failureEvent) {
     return competitiveWhrRunInFlight;
 }
 
-// Recharged RANKED reports (services/rechargedReports.js): a fast loop rates a new report about a
-// second after it arrives; the tick rates whatever is still pending right after its season
-// transitions, both under the reports' lock, so no season is finalized while a report is being rated.
-// A report that fails is logged here once.
-function logRechargedReportFailure(client, report, error) {
-    logRatedError(client, { all: true }, 'recharged.report_failed', error, {
-        report: report.Id,
-        matchId: report.ExternalMatchId
-    });
-}
-
-async function runPendingRechargedReports(client) {
-    return processPendingRechargedReports({
-        client,
-        onReportFailed: (report, error) => logRechargedReportFailure(client, report, error)
-    });
-}
-
+// Recharged RANKED reports (services/rechargedReports.js) are rated by their own loop, about a second
+// after they arrive. It shares a lock with the tick's season transitions, so no season is finalized
+// while a report is being rated. A report that fails is logged here once, a failed run like any
+// other background job.
 function startRechargedReports(client) {
     startRechargedReportLoop({
         client,
-        onReportFailed: (report, error) => logRechargedReportFailure(client, report, error),
-        onRunFailed: error => logBackgroundJobError(client, 'recharged.fast_loop_failed', error)
+        onReportFailed: (report, error) => logRatedError(client, { all: true }, 'recharged.report_failed', error, {
+            report: report.Id,
+            matchId: report.ExternalMatchId
+        }),
+        onRunFailed: error => logBackgroundJobError(client, 'recharged.reports_failed', error)
     });
 }
 
@@ -295,13 +279,8 @@ function pruneReportableMatches(now) {
 async function tick(client) {
     const now = Date.now();
     pruneReportableMatches(now);
-    await runRechargedExclusive(async () => {
-        await handleAutomaticSeasonTransitions(client).catch(error => {
-            logBackgroundJobError(client, 'season.transition_failed', error);
-        });
-        await runPendingRechargedReports(client).catch(error => {
-            logBackgroundJobError(client, 'recharged.reports_failed', error);
-        });
+    await runRechargedExclusive(() => handleAutomaticSeasonTransitions(client)).catch(error => {
+        logBackgroundJobError(client, 'season.transition_failed', error);
     });
 
     const searches = [...state.activeSearchesById.values()];

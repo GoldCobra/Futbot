@@ -58,14 +58,6 @@ beforeEach(() => {
             .sort((a, b) => a.PlayedAtUtc - b.PlayedAtUtc || a.Id - b.Id)
             .slice(0, limit)
             .map(report => ({ ...report }))),
-        getNewRechargedReports: jest.fn(async ({ afterId, limit }) => ({
-            maxId: Math.max(0, ...[...store.reports.keys()]),
-            reports: pendingReports()
-                .filter(report => report.Id > afterId && report.Player1Id && report.Player2Id)
-                .sort((a, b) => a.Id - b.Id)
-                .slice(0, limit)
-                .map(report => ({ ...report }))
-        })),
         getSeasonAt: jest.fn(async () => store.season),
         getRatedMatchByCode: jest.fn(async matchCode => {
             const match = [...store.ratedMatches.values()].find(row => row.MatchCode === matchCode);
@@ -143,7 +135,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     it('rates a pending report as a 1-0 MSC 1v1 match in the season it was played in', async () => {
         addReport();
         const client = { id: 'client' };
-        const summary = await load().processPendingRechargedReports({ client, now: NOW });
+        const summary = await load().rateRechargedReports({ client, now: NOW });
 
         expect(summary).toEqual({ rated: 1, rejected: 0, waiting: 0, failed: 0, deferred: 0 });
         expect(mockReportDao.getSeasonAt).toHaveBeenCalledWith(PLAYED_AT);
@@ -187,7 +179,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
 
     it('gives the series to player 2 when player 2 won more games', async () => {
         addReport({ Player1Score: 0, Player2Score: 1 });
-        await load().processPendingRechargedReports({ now: NOW });
+        await load().rateRechargedReports({ now: NOW });
 
         expect(mockRecordCompetitiveResult).toHaveBeenCalledWith(expect.objectContaining({
             winnerTeamNumber: 2,
@@ -198,7 +190,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
 
     it('takes the games each player won as the series score', async () => {
         addReport({ Player1Score: 1, Player2Score: 2 });
-        await load().processPendingRechargedReports({ now: NOW });
+        await load().rateRechargedReports({ now: NOW });
 
         expect(mockRatedMatchDao.createMatchWithDetails).toHaveBeenCalledWith(expect.objectContaining({ firstTo: 2 }));
         expect(mockRecordCompetitiveResult).toHaveBeenCalledWith(expect.objectContaining({
@@ -211,7 +203,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     it('rates into a season that has ended but is not finalized yet', async () => {
         store.season = { ...SEASONS.chill, LifecycleStatus: 'ending', IsActive: false };
         addReport();
-        const summary = await load().processPendingRechargedReports({ now: NOW });
+        const summary = await load().rateRechargedReports({ now: NOW });
 
         expect(summary.rated).toBe(1);
         expect(mockRatedMatchDao.createMatchWithDetails).toHaveBeenCalledWith(expect.objectContaining({ seasonId: 4 }));
@@ -220,7 +212,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     it('rejects a report played in a finalized season, without rating it', async () => {
         store.season = SEASONS.dusk;
         addReport({ PlayedAtUtc: new Date('2026-11-29T17:45:12Z'), Player1Score: 2, Player2Score: 0 });
-        const summary = await load().processPendingRechargedReports({ now: NOW });
+        const summary = await load().rateRechargedReports({ now: NOW });
 
         expect(summary).toEqual({ rated: 0, rejected: 1, waiting: 0, failed: 0, deferred: 0 });
         expect(store.reports.get(7)).toEqual(expect.objectContaining({ Status: 'rejected', RejectReason: 'season_closed' }));
@@ -231,7 +223,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     it('rejects a report played between two seasons', async () => {
         store.season = null;
         addReport();
-        await load().processPendingRechargedReports({ now: NOW });
+        await load().rateRechargedReports({ now: NOW });
 
         expect(store.reports.get(7)).toEqual(expect.objectContaining({ Status: 'rejected', RejectReason: 'season_closed' }));
         expect(mockRecordCompetitiveResult).not.toHaveBeenCalled();
@@ -240,7 +232,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     it('leaves a report pending while its season has started but is not activated yet', async () => {
         store.season = { Id: 5, LifecycleStatus: 'scheduled', IsActive: false, IsCompleted: false };
         addReport();
-        const summary = await load().processPendingRechargedReports({ now: NOW });
+        const summary = await load().rateRechargedReports({ now: NOW });
 
         expect(summary).toEqual({ rated: 0, rejected: 0, waiting: 1, failed: 0, deferred: 0 });
         expect(store.reports.get(7).Status).toBe('pending');
@@ -250,7 +242,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
 
     it('rejects a report whose player still has no profile after the grace period', async () => {
         addReport({ Player2Id: null, ReceivedAtUtc: new Date(NOW - 25 * 60 * 60_000) });
-        const summary = await load().processPendingRechargedReports({ now: NOW });
+        const summary = await load().rateRechargedReports({ now: NOW });
 
         expect(summary.rejected).toBe(1);
         expect(store.reports.get(7)).toEqual(expect.objectContaining({ Status: 'rejected', RejectReason: 'player_not_found' }));
@@ -259,7 +251,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
 
     it('asks for the reports of one run plus those held back, with the 24-hour profile grace', async () => {
         const reports = load();
-        await reports.processPendingRechargedReports({ now: NOW });
+        await reports.rateRechargedReports({ now: NOW });
 
         expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledWith({
             limit: reports.REPORTS_PER_RUN,
@@ -272,12 +264,12 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
         mockReportDao.markRated.mockRejectedValueOnce(new Error('Request timed out'));
         const reports = load();
 
-        const first = await reports.processPendingRechargedReports({ now: NOW });
+        const first = await reports.rateRechargedReports({ now: NOW });
         expect(first.failed).toBe(1);
         expect(store.reports.get(7).Status).toBe('pending');
         expect(store.ratedMatches.get(900)).toEqual(expect.objectContaining({ Status: 'completed', ratedCount: 1 }));
 
-        const second = await reports.processPendingRechargedReports({ now: NOW + 2 * 60_000 });
+        const second = await reports.rateRechargedReports({ now: NOW + 2 * 60_000 });
         expect(second.rated).toBe(1);
         expect(store.reports.get(7)).toEqual(expect.objectContaining({ Status: 'rated', RatedMatchId: 900 }));
         expect(mockRecordCompetitiveResult).toHaveBeenCalledTimes(1);
@@ -288,7 +280,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     it('finishes a match an earlier run created but did not rate', async () => {
         addReport();
         store.ratedMatches.set(901, { Id: 901, MatchCode: 'recharged:7', SeasonId: 4, Status: 'active', MatchNumber: 150 });
-        const summary = await load().processPendingRechargedReports({ now: NOW });
+        const summary = await load().rateRechargedReports({ now: NOW });
 
         expect(summary.rated).toBe(1);
         expect(mockRecordCompetitiveResult).toHaveBeenCalledWith(expect.objectContaining({ ratedMatchId: 901, seasonId: 4 }));
@@ -298,7 +290,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     it('never rates a match again that staff rolled back', async () => {
         addReport();
         store.ratedMatches.set(902, { Id: 902, MatchCode: 'recharged:7', SeasonId: 4, Status: 'rolled_back', MatchNumber: 151 });
-        await load().processPendingRechargedReports({ now: NOW });
+        await load().rateRechargedReports({ now: NOW });
 
         expect(mockRecordCompetitiveResult).not.toHaveBeenCalled();
         expect(mockRatedMatchDao.createMatchWithDetails).not.toHaveBeenCalled();
@@ -308,7 +300,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     it('rejects the report of a match the season finalization cancelled', async () => {
         addReport();
         store.ratedMatches.set(903, { Id: 903, MatchCode: 'recharged:7', SeasonId: 4, Status: 'cancelled', MatchNumber: 152 });
-        await load().processPendingRechargedReports({ now: NOW });
+        await load().rateRechargedReports({ now: NOW });
 
         expect(mockRecordCompetitiveResult).not.toHaveBeenCalled();
         expect(store.reports.get(7)).toEqual(expect.objectContaining({ Status: 'rejected', RejectReason: 'season_closed' }));
@@ -321,7 +313,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
             store.ratedMatches.set(match.Id, match);
             return { id: 904, matchNumber: 153, seasonMatchNumber: 1, seasonId, status: 'creating', existing: false };
         });
-        const summary = await load().processPendingRechargedReports({ now: NOW });
+        const summary = await load().rateRechargedReports({ now: NOW });
 
         expect(summary.rejected).toBe(1);
         expect(store.reports.get(7)).toEqual(expect.objectContaining({ Status: 'rejected', RejectReason: 'season_closed' }));
@@ -342,42 +334,45 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
         const onReportFailed = jest.fn();
         const reports = load();
 
-        const first = await reports.processPendingRechargedReports({ now: NOW, onReportFailed });
+        const first = await reports.rateRechargedReports({ now: NOW, onReportFailed });
         expect(first).toEqual({ rated: 1, rejected: 0, waiting: 0, failed: 1, deferred: 0 });
         expect(store.reports.get(8).Status).toBe('rated');
         expect(onReportFailed).toHaveBeenCalledTimes(1);
         expect(onReportFailed).toHaveBeenCalledWith(expect.objectContaining({ Id: 7 }), expect.any(Error));
 
-        const held = await reports.processPendingRechargedReports({ now: NOW + 30_000, onReportFailed });
+        const held = await reports.rateRechargedReports({ now: NOW + 30_000, onReportFailed });
         expect(held).toEqual({ rated: 0, rejected: 0, waiting: 0, failed: 0, deferred: 1 });
 
-        const retried = await reports.processPendingRechargedReports({ now: NOW + 61_000, onReportFailed });
+        const retried = await reports.rateRechargedReports({ now: NOW + 61_000, onReportFailed });
         expect(retried.failed).toBe(1);
         expect(onReportFailed).toHaveBeenCalledTimes(1);
 
-        const fourMinutesLater = await reports.processPendingRechargedReports({ now: NOW + 61_000 + 4 * 60_000, onReportFailed });
+        const fourMinutesLater = await reports.rateRechargedReports({ now: NOW + 61_000 + 4 * 60_000, onReportFailed });
         expect(fourMinutesLater.deferred).toBe(1);
 
-        const recovered = await reports.processPendingRechargedReports({ now: NOW + 61_000 + 5 * 60_000, onReportFailed });
+        const recovered = await reports.rateRechargedReports({ now: NOW + 61_000 + 5 * 60_000, onReportFailed });
         expect(recovered.rated).toBe(1);
         expect(store.reports.get(7).Status).toBe('rated');
     });
 
-    it('ends the run on a lost database connection so the tick reports the outage', async () => {
+    it('ends the run on a lost database connection so the loop reports the outage', async () => {
         addReport();
         const lost = Object.assign(new Error('Failed to connect to mssql:1433'), { name: 'ConnectionError', code: 'ESOCKET' });
         mockReportDao.getSeasonAt.mockRejectedValueOnce(lost);
 
-        await expect(load().processPendingRechargedReports({ now: NOW })).rejects.toBe(lost);
+        await expect(load().rateRechargedReports({ now: NOW })).rejects.toBe(lost);
         expect(store.reports.get(7).Status).toBe('pending');
     });
 
-    it('does nothing while RECHARGED_REPORTS_ENABLED is off', async () => {
-        process.env.RECHARGED_REPORTS_ENABLED = 'false';
+    it('ends the run on a request timeout as well, instead of trying every further report', async () => {
         addReport();
+        addReport({ Id: 8, ExternalMatchId: 'wfc-2026-12-03-000008', PlayedAtUtc: new Date(PLAYED_AT.getTime() + 1000) });
+        const timeout = Object.assign(new Error('Timeout: Request failed to complete in 30000ms'), { name: 'RequestError', code: 'ETIMEOUT' });
+        mockReportDao.getSeasonAt.mockRejectedValueOnce(timeout);
 
-        await expect(load().processPendingRechargedReports({ now: NOW })).resolves.toBeNull();
-        expect(mockReportDao.getPendingRechargedReports).not.toHaveBeenCalled();
+        await expect(load().rateRechargedReports({ now: NOW })).rejects.toBe(timeout);
+        expect(mockReportDao.getSeasonAt).toHaveBeenCalledTimes(1);
+        expect(store.reports.get(8).Status).toBe('pending');
     });
 
     it('rates each report once, however often the run repeats', async () => {
@@ -386,7 +381,7 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
         }
         const reports = load();
         for (let run = 0; run < 3; run += 1) {
-            await reports.processPendingRechargedReports({ now: NOW + run * 60_000 });
+            await reports.rateRechargedReports({ now: NOW + run * 60_000 });
         }
 
         expect(mockRecordCompetitiveResult).toHaveBeenCalledTimes(5);
@@ -398,68 +393,8 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
     });
 });
 
-describe('the fast loop', () => {
-    it('rates new reports at once, oldest played first, and moves its floor up behind the newest id', async () => {
-        addReport({ Id: 41, ExternalMatchId: 'wfc-41', PlayedAtUtc: new Date(PLAYED_AT.getTime() + 2000) });
-        addReport({ Id: 42, ExternalMatchId: 'wfc-42', PlayedAtUtc: new Date(PLAYED_AT.getTime() + 1000) });
-        addReport({ Id: 300, ExternalMatchId: 'wfc-300', Status: 'rated' });
-        const reports = load();
-
-        const summary = await reports.processNewRechargedReports({ now: NOW });
-        expect(summary.rated).toBe(2);
-        expect(mockReportDao.getNewRechargedReports).toHaveBeenLastCalledWith({ afterId: 0, limit: reports.REPORTS_PER_RUN });
-        expect(mockRecordCompetitiveResult.mock.calls.map(([call]) => call.matchCode)).toEqual(['recharged:42', 'recharged:41']);
-
-        await reports.processNewRechargedReports({ now: NOW });
-        expect(mockReportDao.getNewRechargedReports).toHaveBeenLastCalledWith({ afterId: 300 - reports.FAST_LOOK_BEHIND_IDS, limit: reports.REPORTS_PER_RUN });
-        expect(mockRecordCompetitiveResult).toHaveBeenCalledTimes(2);
-    });
-
-    it('leaves a report without both profiles to the minute tick', async () => {
-        addReport({ Player2Id: null });
-        const summary = await load().processNewRechargedReports({ now: NOW });
-
-        expect(summary).toEqual({ rated: 0, rejected: 0, waiting: 0, failed: 0, deferred: 0 });
-        expect(store.reports.get(7).Status).toBe('pending');
-    });
-
-    it('skips its beat while the minute tick holds the lock, and runs on the next one', async () => {
-        addReport();
-        const reports = load();
-        let releaseTick;
-        const tickWork = reports.runRechargedExclusive(() => new Promise(resolve => { releaseTick = resolve; }));
-        expect(reports.isRechargedExclusiveBusy()).toBe(true);
-
-        await reports.__runFastLoopOnceForTests();
-        expect(mockReportDao.getNewRechargedReports).not.toHaveBeenCalled();
-
-        releaseTick();
-        await tickWork;
-        expect(reports.isRechargedExclusiveBusy()).toBe(false);
-        await reports.__runFastLoopOnceForTests();
-        expect(store.reports.get(7).Status).toBe('rated');
-        reports.__resetForTests();
-    });
-
-    it('runs the tick\'s work only after a fast run in progress has finished', async () => {
-        const reports = load();
-        const order = [];
-        let releaseFast;
-        const fast = reports.runRechargedExclusive(async () => {
-            order.push('fast:start');
-            await new Promise(resolve => { releaseFast = resolve; });
-            order.push('fast:end');
-        });
-        const tick = reports.runRechargedExclusive(async () => { order.push('tick'); });
-        await Promise.resolve();
-        releaseFast();
-        await Promise.all([fast, tick]);
-
-        expect(order).toEqual(['fast:start', 'fast:end', 'tick']);
-        expect(reports.isRechargedExclusiveBusy()).toBe(false);
-    });
-
-    it('beats about once a second once started, and stops', async () => {
+describe('the loop', () => {
+    it('rates the pending reports at once when started, then about once a second, and stops', async () => {
         jest.useFakeTimers();
         try {
             addReport();
@@ -467,17 +402,22 @@ describe('the fast loop', () => {
             expect(reports.startRechargedReportLoop({ client: { id: 'client' } })).toBe(true);
             expect(reports.startRechargedReportLoop({})).toBe(false);
 
-            await jest.advanceTimersByTimeAsync(reports.FAST_INTERVAL_MS);
+            await jest.advanceTimersByTimeAsync(0);
             expect(store.reports.get(7).Status).toBe('rated');
             expect(mockRecordCompetitiveResult).toHaveBeenCalledWith(expect.objectContaining({ client: { id: 'client' } }));
 
-            await jest.advanceTimersByTimeAsync(3 * reports.FAST_INTERVAL_MS);
-            const looks = mockReportDao.getNewRechargedReports.mock.calls.length;
-            expect(looks).toBe(4);
+            addReport({ Id: 8, ExternalMatchId: 'wfc-2026-12-03-000008' });
+            await jest.advanceTimersByTimeAsync(reports.LOOP_INTERVAL_MS);
+            expect(store.reports.get(8).Status).toBe('rated');
+            const looks = mockReportDao.getPendingRechargedReports.mock.calls.length;
+            expect(looks).toBe(2);
+
+            await jest.advanceTimersByTimeAsync(3 * reports.LOOP_INTERVAL_MS);
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(looks + 3);
 
             reports.stopRechargedReportLoop();
-            await jest.advanceTimersByTimeAsync(5 * reports.FAST_INTERVAL_MS);
-            expect(mockReportDao.getNewRechargedReports).toHaveBeenCalledTimes(looks);
+            await jest.advanceTimersByTimeAsync(5 * reports.LOOP_INTERVAL_MS);
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(looks + 3);
         } finally {
             jest.useRealTimers();
         }
@@ -486,32 +426,68 @@ describe('the fast loop', () => {
     it('does not start while RECHARGED_REPORTS_ENABLED is off', () => {
         process.env.RECHARGED_REPORTS_ENABLED = 'false';
         expect(load().startRechargedReportLoop({})).toBe(false);
+        expect(mockReportDao.getPendingRechargedReports).not.toHaveBeenCalled();
     });
 
-    it('waits longer after a failed look and reports the first failure of a streak only', async () => {
+    it('rates only after season transitions in progress have finished, and never beside them', async () => {
+        jest.useFakeTimers();
+        try {
+            addReport();
+            const reports = load();
+            const order = [];
+            let finishTransitions;
+            const transitions = reports.runRechargedExclusive(async () => {
+                order.push('transitions:start');
+                await new Promise(resolve => { finishTransitions = resolve; });
+                order.push('transitions:end');
+            });
+            mockReportDao.getPendingRechargedReports.mockImplementation(async () => {
+                order.push('rating');
+                return [];
+            });
+
+            reports.startRechargedReportLoop({});
+            await jest.advanceTimersByTimeAsync(5 * reports.LOOP_INTERVAL_MS);
+            expect(order).toEqual(['transitions:start']);
+
+            finishTransitions();
+            await transitions;
+            await jest.advanceTimersByTimeAsync(0);
+            expect(order).toEqual(['transitions:start', 'transitions:end', 'rating']);
+
+            const later = reports.runRechargedExclusive(async () => { order.push('transitions:again'); });
+            await later;
+            expect(order.slice(-1)).toEqual(['transitions:again']);
+            reports.stopRechargedReportLoop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('waits longer after a failed run and reports the first failure of a streak only', async () => {
         jest.useFakeTimers();
         try {
             const lost = Object.assign(new Error('Failed to connect to mssql:1433'), { name: 'ConnectionError', code: 'ESOCKET' });
-            mockReportDao.getNewRechargedReports.mockRejectedValue(lost);
+            mockReportDao.getPendingRechargedReports.mockRejectedValue(lost);
             const onRunFailed = jest.fn();
             const reports = load();
             reports.startRechargedReportLoop({ onRunFailed });
 
-            await jest.advanceTimersByTimeAsync(reports.FAST_INTERVAL_MS);
-            expect(mockReportDao.getNewRechargedReports).toHaveBeenCalledTimes(1);
+            await jest.advanceTimersByTimeAsync(0);
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(1);
             expect(onRunFailed).toHaveBeenCalledWith(lost);
 
             await jest.advanceTimersByTimeAsync(4_000);
-            expect(mockReportDao.getNewRechargedReports).toHaveBeenCalledTimes(1);
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(1);
             await jest.advanceTimersByTimeAsync(1_000);
-            expect(mockReportDao.getNewRechargedReports).toHaveBeenCalledTimes(2);
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(2);
             expect(onRunFailed).toHaveBeenCalledTimes(1);
 
-            mockReportDao.getNewRechargedReports.mockResolvedValue({ maxId: 0, reports: [] });
+            mockReportDao.getPendingRechargedReports.mockResolvedValue([]);
             await jest.advanceTimersByTimeAsync(15_000);
-            expect(mockReportDao.getNewRechargedReports).toHaveBeenCalledTimes(3);
-            await jest.advanceTimersByTimeAsync(reports.FAST_INTERVAL_MS);
-            expect(mockReportDao.getNewRechargedReports).toHaveBeenCalledTimes(4);
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(3);
+            await jest.advanceTimersByTimeAsync(reports.LOOP_INTERVAL_MS);
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(4);
             reports.stopRechargedReportLoop();
         } finally {
             jest.useRealTimers();
