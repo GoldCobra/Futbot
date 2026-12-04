@@ -14,8 +14,8 @@ process.env.DB_SERVER = '127.0.0.1';
 // The rated queue tests use MSC as their sample game, although MSC rated is shut down in production
 // (src/utils/constants.js). The shutdown tests set this variable themselves.
 process.env.RATED_QUEUE_DISABLED_GAME_TYPES = '';
-// The tick rates Recharged reports (src/services/rechargedReports.js); the rated queue tests count the
-// tick's queries, so the job is off unless a test switches it on.
+// The rated queue starts the Recharged reports' loop (src/services/rechargedReports.js); the rated queue
+// tests count their queries, so the loop is off unless a test switches it on.
 process.env.RECHARGED_REPORTS_ENABLED = 'false';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '::ffff:127.0.0.1']);

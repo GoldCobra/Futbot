@@ -11,7 +11,10 @@ const mockRunRechargedExclusive = jest.fn(async work => {
         mockCalls.push('lock:end');
     }
 });
-const mockStartRechargedReportLoop = jest.fn(() => true);
+const mockStartRechargedReportLoop = jest.fn(() => {
+    mockCalls.push('loop:start');
+    return true;
+});
 const mockStopRechargedReportLoop = jest.fn();
 const mockLogRatedError = jest.fn();
 
@@ -111,7 +114,7 @@ describe('the rated queue tick and the Recharged reports', () => {
         expect(mockCalls).toContain('whr-sync');
     });
 
-    it('starts the reports\' loop after the start-up recovery and stops it on shutdown', async () => {
+    it('starts the reports\' loop right after the start-up season transitions and stops it on shutdown', async () => {
         // The start-up log cleanup finds no log threads in this client; that is not what this test is about.
         jest.spyOn(console, 'error').mockImplementation(() => {});
         await competitiveRatedQueue.ensureCompetitiveRatedQueue(client);
@@ -123,8 +126,8 @@ describe('the rated queue tick and the Recharged reports', () => {
             onReportFailed: expect.any(Function),
             onRunFailed: expect.any(Function)
         });
-        // The start-up season transitions ran before the loop started.
-        expect(mockCalls.indexOf('season-activate')).toBeGreaterThanOrEqual(0);
+        // The start-up season transitions ran under the lock, and the loop started right after them.
+        expect(mockCalls.slice(0, 6)).toEqual(['lock:start', 'season-ending', 'season-finalize', 'season-activate', 'lock:end', 'loop:start']);
 
         const error = new Error('Invalid object name');
         options.onRunFailed(error);

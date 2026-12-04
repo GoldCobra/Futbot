@@ -169,9 +169,10 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
             homeTeamNumber: 1,
             awayTeamNumber: 2,
             client,
-            guildId: '268737069939949569',
-            completedAtUtc: PLAYED_AT
+            guildId: '268737069939949569'
         }));
+        // Completed at the rating time, so a rebuild replays matches in the order they were rated.
+        expect(rating.completedAtUtc).toBeUndefined();
         // Like a queue match, the legacy mirror and WHR follow from the rating itself.
         expect(rating.skipWhrSync).toBeUndefined();
         expect(store.reports.get(7)).toEqual(expect.objectContaining({ Status: 'rated', RatedMatchId: 900 }));
@@ -238,6 +239,25 @@ describe('Recharged reports as rated MSC 1v1 matches', () => {
         expect(store.reports.get(7).Status).toBe('pending');
         expect(mockReportDao.markRejected).not.toHaveBeenCalled();
         expect(mockRecordCompetitiveResult).not.toHaveBeenCalled();
+    });
+
+    it('looks at a waiting report again after 15 seconds and logs it once', async () => {
+        store.season = { Id: 5, LifecycleStatus: 'scheduled', IsActive: false, IsCompleted: false };
+        addReport();
+        const reports = load();
+
+        await reports.rateRechargedReports({ now: NOW });
+        expect(await reports.rateRechargedReports({ now: NOW + 14_000 })).toEqual({ rated: 0, rejected: 0, waiting: 0, failed: 0, deferred: 1 });
+        expect(mockReportDao.getSeasonAt).toHaveBeenCalledTimes(1);
+
+        await reports.rateRechargedReports({ now: NOW + 15_000 });
+        expect(mockReportDao.getSeasonAt).toHaveBeenCalledTimes(2);
+        const waitLines = console.log.mock.calls.filter(([line]) => String(line).includes('waits'));
+        expect(waitLines).toHaveLength(1);
+
+        store.season = SEASONS.chill;
+        await reports.rateRechargedReports({ now: NOW + 30_000 });
+        expect(store.reports.get(7).Status).toBe('rated');
     });
 
     it('rejects a report whose player still has no profile after the grace period', async () => {
@@ -429,7 +449,7 @@ describe('the loop', () => {
         expect(mockReportDao.getPendingRechargedReports).not.toHaveBeenCalled();
     });
 
-    it('rates only after season transitions in progress have finished, and never beside them', async () => {
+    it('rates a report only after season transitions in progress have finished, and never beside them', async () => {
         jest.useFakeTimers();
         try {
             addReport();
@@ -441,9 +461,10 @@ describe('the loop', () => {
                 await new Promise(resolve => { finishTransitions = resolve; });
                 order.push('transitions:end');
             });
-            mockReportDao.getPendingRechargedReports.mockImplementation(async () => {
+            const findMatch = mockReportDao.getRatedMatchByCode.getMockImplementation();
+            mockReportDao.getRatedMatchByCode.mockImplementation(async matchCode => {
                 order.push('rating');
-                return [];
+                return findMatch(matchCode);
             });
 
             reports.startRechargedReportLoop({});
@@ -454,11 +475,54 @@ describe('the loop', () => {
             await transitions;
             await jest.advanceTimersByTimeAsync(0);
             expect(order).toEqual(['transitions:start', 'transitions:end', 'rating']);
+            expect(store.reports.get(7).Status).toBe('rated');
+            await reports.stopRechargedReportLoop();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
 
-            const later = reports.runRechargedExclusive(async () => { order.push('transitions:again'); });
-            await later;
-            expect(order.slice(-1)).toEqual(['transitions:again']);
-            reports.stopRechargedReportLoop();
+    it('lets the season transitions in between two reports of one run', async () => {
+        addReport();
+        addReport({ Id: 8, ExternalMatchId: 'wfc-2026-12-03-000008', PlayedAtUtc: new Date(PLAYED_AT.getTime() + 1000) });
+        const reports = load();
+        const order = [];
+        const findMatch = mockReportDao.getRatedMatchByCode.getMockImplementation();
+        mockReportDao.getRatedMatchByCode.mockImplementation(async matchCode => {
+            order.push(matchCode);
+            if (matchCode === 'recharged:7') {
+                reports.runRechargedExclusive(async () => { order.push('transitions'); });
+            }
+            return findMatch(matchCode);
+        });
+
+        await reports.rateRechargedReports({ now: NOW });
+        expect(order).toEqual(['recharged:7', 'transitions', 'recharged:8']);
+    });
+
+    it('keeps one beat chain through a quick stop and start, and its stop waits for the run in progress', async () => {
+        jest.useFakeTimers();
+        try {
+            const reports = load();
+            let finishRun;
+            mockReportDao.getPendingRechargedReports.mockImplementationOnce(() => new Promise(resolve => { finishRun = () => resolve([]); }));
+            reports.startRechargedReportLoop({});
+            await jest.advanceTimersByTimeAsync(0);
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(1);
+
+            let stopped = false;
+            const stop = reports.stopRechargedReportLoop().then(() => { stopped = true; });
+            await jest.advanceTimersByTimeAsync(0);
+            expect(stopped).toBe(false);
+            expect(reports.startRechargedReportLoop({})).toBe(true);
+            finishRun();
+            await stop;
+            expect(stopped).toBe(true);
+
+            await jest.advanceTimersByTimeAsync(3 * reports.LOOP_INTERVAL_MS);
+            // The new start's first beat plus three more; the stopped run scheduled nothing.
+            expect(mockReportDao.getPendingRechargedReports).toHaveBeenCalledTimes(1 + 1 + 3);
+            await reports.stopRechargedReportLoop();
         } finally {
             jest.useRealTimers();
         }

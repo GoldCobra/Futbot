@@ -6,14 +6,16 @@
 // a report counts about a second after it arrives (the website's POST /matches waits for that and
 // answers with both players' new rating). The same loop finishes whatever is still pending after a
 // restart, retries a report that failed, and rejects one whose player has no profile after the grace
-// period. It runs under one lock with the rated queue's season transitions, so a season is never
-// finalized under a report being rated.
+// period. Each report is rated under one lock with the rated queue's season transitions, so a season
+// is never finalized under a report being rated, and the queue's tick never waits for more than one.
 //
 // A report becomes an ordinary completed rated match, as a queue match does: RatedMatch with the
 // MatchCode recharged:<report id>, ELO, placement, rank, wins and losses, season rewards, the Discord
 // rank role and the legacy mirror (WHR, all-time records, head to head); the rank role and the mirror
 // follow right after, in the background. It counts in the season in which it was played, while that
-// season is not finalized yet. The score is the games each player won, as the WFC server sends it:
+// season is not finalized yet, and is completed at the time it is rated: a rebuild of the ladder (after a
+// rollback) replays matches in that order, which must be the order they were rated in, also for a report
+// that waited or arrived late. The score is the games each player won, as the WFC server sends it:
 // RANKED is one game (first to 10 goals, owner 2026-12-03), so 1-0. Each report is closed once: 'rated'
 // with its RatedMatchId, or 'rejected' with a reason. Every step can run again after a stop at any
 // point without rating a match twice: the MatchCode is unique, the match creation and the rating find
@@ -41,6 +43,8 @@ const REPORTS_PER_RUN = 50;
 const MISSING_PROFILE_GRACE_MINUTES = 24 * 60;
 // A report whose rating fails for another reason than a lost connection is tried again later.
 const REPORT_RETRY_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+// A report played in a season that is not activated yet is looked at again after this long.
+const WAITING_RECHECK_MS = 15_000;
 
 const REJECT_REASONS = Object.freeze({
     // A Discord id without a player profile on mariostrikers.gg, still after the grace period.
@@ -51,7 +55,8 @@ const REJECT_REASONS = Object.freeze({
 
 const OPEN_SEASON_STATES = new Set(['active', 'ending']);
 
-const failuresByReportId = new Map();
+// Reports held back for a while: after a failure (`failures` counts them) or while their season waits.
+const heldBackByReportId = new Map();
 
 function isRechargedReportsEnabled(env = process.env) {
     const value = String(env.RECHARGED_REPORTS_ENABLED ?? '').trim().toLowerCase();
@@ -135,8 +140,7 @@ async function rateReport(report, season, existingMatch, client) {
             homeTeamNumber: 1,
             awayTeamNumber: 2,
             client,
-            guildId: CONSTANTS.GUILD_ID,
-            completedAtUtc: report.PlayedAtUtc
+            guildId: CONSTANTS.GUILD_ID
         });
     } catch (error) {
         // The season finalization cancelled the match between its creation and its rating.
@@ -198,9 +202,9 @@ function getBackoffMs(schedule, failureCount) {
 }
 
 function recordFailure(report, error, now, onReportFailed) {
-    const previous = failuresByReportId.get(report.Id);
-    const count = (previous?.count ?? 0) + 1;
-    failuresByReportId.set(report.Id, { count, retryAt: now + getBackoffMs(REPORT_RETRY_BACKOFF_MS, count) });
+    const previous = heldBackByReportId.get(report.Id);
+    const count = (previous?.failures ?? 0) + 1;
+    heldBackByReportId.set(report.Id, { failures: count, retryAt: now + getBackoffMs(REPORT_RETRY_BACKOFF_MS, count) });
     console.error(`[Recharged] Report ${report.Id} (${report.ExternalMatchId}) failed (attempt ${count}): ${error.message}`);
     // Staff hear about a report once per bot start, not on every retry.
     if (count === 1 && typeof onReportFailed === 'function') {
@@ -232,10 +236,11 @@ function isDatabaseTrouble(error) {
     return isConnectionFailure(error) || error?.code === 'ETIMEOUT';
 }
 
-// One run: the pending reports, oldest played first. Database trouble ends the run (the next one
-// starts over); any other failure only holds back that report for a while.
+// One run: the pending reports, oldest played first, each under the lock. Database trouble ends the
+// run (the next one starts over); any other failure only holds back that report for a while, and a
+// report whose season waits is looked at again after WAITING_RECHECK_MS (and logged once).
 async function rateRechargedReports({ client = null, now = Date.now(), onReportFailed = null } = {}) {
-    const heldBack = [...failuresByReportId.values()].filter(failure => failure.retryAt > now).length;
+    const heldBack = [...heldBackByReportId.values()].filter(entry => entry.retryAt > now).length;
     const reports = await reportDao.getPendingRechargedReports({
         limit: REPORTS_PER_RUN + heldBack,
         missingProfileGraceMinutes: MISSING_PROFILE_GRACE_MINUTES
@@ -245,16 +250,21 @@ async function rateRechargedReports({ client = null, now = Date.now(), onReportF
     let attempted = 0;
     for (const report of reports) {
         if (attempted >= REPORTS_PER_RUN) break;
-        const failure = failuresByReportId.get(report.Id);
-        if (failure && failure.retryAt > now) {
+        const held = heldBackByReportId.get(report.Id);
+        if (held && held.retryAt > now) {
             summary.deferred += 1;
             continue;
         }
         attempted += 1;
         try {
-            const outcome = await processRechargedReport(report, { client });
+            const outcome = await runRechargedExclusive(() => processRechargedReport(report, { client }));
             summary[outcome.status] += 1;
-            failuresByReportId.delete(report.Id);
+            if (outcome.status === 'waiting') {
+                heldBackByReportId.set(report.Id, { failures: held?.failures ?? 0, waiting: true, retryAt: now + WAITING_RECHECK_MS });
+                if (!held?.waiting) console.log(describeOutcome(report, outcome));
+                continue;
+            }
+            heldBackByReportId.delete(report.Id);
             console.log(describeOutcome(report, outcome));
         } catch (error) {
             if (isDatabaseTrouble(error)) throw error;
@@ -265,27 +275,34 @@ async function rateRechargedReports({ client = null, now = Date.now(), onReportF
     return summary;
 }
 
+// `generation` changes with every start and stop: a beat of an earlier start never schedules another.
 const loop = {
     started: false,
+    generation: 0,
     timer: null,
+    running: null,
     failures: 0,
     options: {}
 };
 
-function scheduleBeat(delayMs) {
-    if (!loop.started) return;
-    loop.timer = setTimeout(beat, delayMs);
+function scheduleBeat(generation, delayMs) {
+    if (!loop.started || generation !== loop.generation) return;
+    loop.timer = setTimeout(() => {
+        loop.timer = null;
+        loop.running = beat(generation).finally(() => {
+            loop.running = null;
+        });
+    }, delayMs);
     loop.timer.unref?.();
 }
 
-// One beat: a run under the lock (behind season transitions in progress), then the next beat. After a
-// failed run it waits longer and reports the first failure of a streak only.
-async function beat() {
-    loop.timer = null;
+// One beat: a run (each report under the lock, behind season transitions in progress), then the next
+// beat. After a failed run it waits longer and reports the first failure of a streak only.
+async function beat(generation) {
     const { client = null, onReportFailed = null, onRunFailed = null } = loop.options;
     let delayMs = LOOP_INTERVAL_MS;
     try {
-        await runRechargedExclusive(() => rateRechargedReports({ client, onReportFailed }));
+        await rateRechargedReports({ client, onReportFailed });
         loop.failures = 0;
     } catch (error) {
         loop.failures += 1;
@@ -298,7 +315,7 @@ async function beat() {
             }
         }
     }
-    scheduleBeat(delayMs);
+    scheduleBeat(generation, delayMs);
 }
 
 function startRechargedReportLoop({ client = null, onReportFailed = null, onRunFailed = null } = {}) {
@@ -306,23 +323,28 @@ function startRechargedReportLoop({ client = null, onReportFailed = null, onRunF
         return false;
     }
     loop.started = true;
+    loop.generation += 1;
     loop.failures = 0;
     loop.options = { client, onReportFailed, onRunFailed };
-    scheduleBeat(0);
+    scheduleBeat(loop.generation, 0);
     return true;
 }
 
+// Stops the loop; the answer settles once a run in progress has finished (shutdown waits for it before
+// it closes the database pool).
 function stopRechargedReportLoop() {
     loop.started = false;
+    loop.generation += 1;
     if (loop.timer) {
         clearTimeout(loop.timer);
         loop.timer = null;
     }
+    return loop.running ?? Promise.resolve();
 }
 
 function __resetForTests() {
     stopRechargedReportLoop();
-    failuresByReportId.clear();
+    heldBackByReportId.clear();
     loop.failures = 0;
     loop.options = {};
     exclusiveTail = Promise.resolve();

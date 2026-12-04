@@ -376,11 +376,13 @@ async function ensureCompetitiveRatedQueue(client) {
         meta.channelLockApplied = false;
     }
     try {
-        await handleAutomaticSeasonTransitions(client);
+        await runRechargedExclusive(() => handleAutomaticSeasonTransitions(client));
     } catch (err) {
         console.error(`[RatedQueue] Season transition recovery failed: ${err.message}`);
         logBackgroundJobError(client, 'season.transition_recovery_failed', err);
     }
+    // Right after the start-up season transitions: the reports' loop needs nothing else of the start-up.
+    startRechargedReports(client);
     try {
         await reconcileAllPanels(client);
     } catch (err) {
@@ -408,8 +410,6 @@ async function ensureCompetitiveRatedQueue(client) {
         console.error(`[RatedQueue] Pending Competitive DB op recovery failed: ${err.message}`);
         logBackgroundJobError(client, 'competitive_db.pending_recovery_initial_failed', err);
     }
-    // After the start-up season transitions, so the loop never runs beside them.
-    startRechargedReports(client);
 }
 
 // Staff escape hatch (/ratedreset): drops every search and live match from memory, including
@@ -418,7 +418,7 @@ async function ensureCompetitiveRatedQueue(client) {
 // Shutdown (SIGTERM from docker compose): stops the queue's timers, sends buffered log lines and
 // saves the runtime state one last time, so the restarted bot resumes from the latest state.
 async function stopCompetitiveRatedQueue() {
-    stopRechargedReportLoop();
+    await stopRechargedReportLoop();
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
