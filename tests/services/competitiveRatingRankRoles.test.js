@@ -57,10 +57,36 @@ describe('competitiveRating rank role assignment', () => {
         ]);
         const { client, member } = createClientWithMember(['role-bronze-3', 'role-other']);
 
-        await assignCompRankRoles(client, 'guild-1', 'discord-1', 3);
+        expect(await assignCompRankRoles(client, 'guild-1', 'discord-1', 3)).toBe(true);
 
         expect(member.roles.remove).not.toHaveBeenCalled();
         expect(member.roles.add).not.toHaveBeenCalled();
+    });
+
+    it('answers false when a role change fails, and still makes the other change', async () => {
+        const { assignCompRankRoles } = loadServiceWithThresholds([
+            { RankNumber: 0, DiscordRoleId: 'role-unranked' },
+            { RankNumber: 3, DiscordRoleId: 'role-bronze-3' }
+        ]);
+        const { client, member } = createClientWithMember(['role-unranked']);
+        member.roles.remove.mockRejectedValueOnce(new Error('Service Unavailable'));
+
+        expect(await assignCompRankRoles(client, 'guild-1', 'discord-1', 3)).toBe(false);
+        expect(member.roles.add).toHaveBeenCalledWith('role-bronze-3');
+    });
+
+    it('answers false when Discord fails before the member is read, true when the user is not on the server', async () => {
+        const { assignCompRankRoles } = loadServiceWithThresholds([
+            { RankNumber: 0, DiscordRoleId: 'role-unranked' }
+        ]);
+        const down = { guilds: { fetch: jest.fn(async () => { throw new Error('Connect Timeout Error'); }) } };
+        expect(await assignCompRankRoles(down, 'guild-1', 'discord-1', 0)).toBe(false);
+
+        const { client, guild } = createClientWithMember([]);
+        guild.members.fetch.mockRejectedValueOnce(Object.assign(new Error('Unknown Member'), { code: 10007 }));
+        expect(await assignCompRankRoles(client, 'guild-1', 'discord-1', 0)).toBe(true);
+        guild.members.fetch.mockRejectedValueOnce(Object.assign(new Error('Internal Server Error'), { code: 0 }));
+        expect(await assignCompRankRoles(client, 'guild-1', 'discord-1', 0)).toBe(false);
     });
 
     it('removes only the other rank roles and keeps a target role the member holds', async () => {

@@ -1,6 +1,7 @@
 // The rated queue's tick: the season transitions, then the rank roles the website asked for when it rated Recharged
-// reports (CompetitiveRankRoleSync), then the rest of the tick; the start-up does the same once. A failed step is
-// logged like any other background job and the tick goes on.
+// reports (CompetitiveRankRoleSync), detached, then the rest of the tick; the start-up does the same once. Both run in
+// one line, and a tick never waits for a rank role run. A failed step is logged like any other background job and the
+// tick goes on.
 const mockCalls = [];
 const mockLogRatedError = jest.fn();
 
@@ -104,24 +105,26 @@ describe('the rated queue tick', () => {
         await settle();
     });
 
-    it('runs the next season transitions only after the rank role run before them', async () => {
+    it('a tick during a rank role run does not wait for it: its season transitions follow that run, once', async () => {
         const { processRankRoleSyncs } = require('../../src/services/competitiveRating');
         let finish;
         processRankRoleSyncs.mockImplementationOnce(() => new Promise(resolve => {
             mockCalls.push('rank-roles:start');
-            finish = () => { mockCalls.push('rank-roles:end'); resolve({ handled: 1, dropped: 0 }); };
+            finish = () => { mockCalls.push('rank-roles:end'); resolve({ handled: 1, dropped: 0, failed: 0 }); };
         }));
 
         await competitiveRatedQueue.__tickForTests(client);
         mockCalls.length = 0;
-        const nextTick = competitiveRatedQueue.__tickForTests(client);
-        await new Promise(resolve => setImmediate(resolve));
+        await competitiveRatedQueue.__tickForTests(client);
+        expect(mockCalls).toContain('whr-sync');
         expect(mockCalls).not.toContain('season-ending');
+        await competitiveRatedQueue.__tickForTests(client);
         finish();
-        await nextTick;
+        await settle();
 
         expect(mockCalls.indexOf('rank-roles:end')).toBeLessThan(mockCalls.indexOf('season-ending'));
-        await settle();
+        expect(mockCalls.filter(call => call === 'season-ending')).toHaveLength(1);
+        expect(mockCalls.filter(call => call === 'rank-roles')).toHaveLength(1);
     });
 
     it('logs failed season transitions and still finishes the tick', async () => {

@@ -7,6 +7,15 @@ const dao = new CompetitiveRatingDao();
 const whrSyncDao = new CompetitiveWhrSyncDao();
 const RANK_THRESHOLD_CACHE_MS = 5 * 60_000;
 const LEGACY_RANK_ROLE_IDS = new Set((CONSTANTS.LEGACY_RANK_ROLE_IDS ?? []).map(String));
+// Discord's answers for a user who is not on the server: there is no role to give.
+const UNKNOWN_MEMBER = 10007;
+const UNKNOWN_USER = 10013;
+// The website's rank role requests (processRankRoleSyncs): the pause before a failed one is tried again, by the
+// player's failures in a row; a run's time budget; failures in a row that end a run (Discord is likely down).
+const RANK_ROLE_RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+const RANK_ROLE_RUN_BUDGET_MS = 30_000;
+const RANK_ROLE_FAILURES_TO_STOP = 3;
+const rankRoleRetries = new Map();
 let rankThresholdCache = {
     expiresAt: 0,
     rows: null
@@ -48,8 +57,11 @@ function toCompetitiveRankRoleIds(thresholds) {
         .filter(roleId => roleId && !LEGACY_RANK_ROLE_IDS.has(String(roleId)));
 }
 
+// Gives the member the competitive rank role of highestRank and takes the other ones. Answers whether that is settled:
+// true when done, when nothing had to change or when the user is not on the server; false when Discord or the database
+// failed, so trying again is worth it. It never throws: rating writes must not depend on Discord role APIs.
 async function assignCompRankRoles(client, guildId, discordId, highestRank) {
-    if (!client || !guildId || !discordId) return;
+    if (!client || !guildId || !discordId) return true;
 
     try {
         const thresholds = await getCachedRankThresholds();
@@ -58,24 +70,31 @@ async function assignCompRankRoles(client, guildId, discordId, highestRank) {
         const roleId = targetRoleId && !LEGACY_RANK_ROLE_IDS.has(String(targetRoleId))
             ? targetRoleId
             : null;
-        if (!compRoleIds.length) return;
+        if (!compRoleIds.length) return true;
 
-        const guild = await client.guilds.fetch(guildId).catch(() => null);
-        if (!guild) return;
-        const member = await guild.members.fetch(discordId).catch(() => null);
-        if (!member) return;
+        const guild = await client.guilds.fetch(guildId);
+        const member = await guild.members.fetch(discordId).catch(error => {
+            if (error?.code === UNKNOWN_MEMBER || error?.code === UNKNOWN_USER) return null;
+            throw error;
+        });
+        if (!member) return true;
 
         // Only what differs: the other competitive rank roles go, the target comes if it is missing, and a member who
-        // holds exactly the target role costs no Discord call at all.
+        // holds exactly the target role costs no Discord call at all. One failed change does not stop the others.
+        let settled = true;
+        const failed = () => {
+            settled = false;
+        };
         const held = member.roles.cache.filter(role => compRoleIds.includes(role.id));
         const toRemove = [...held.values()].filter(role => role.id !== roleId);
-        await Promise.all(toRemove.map(role => member.roles.remove(role).catch(() => {})));
+        await Promise.all(toRemove.map(role => member.roles.remove(role).catch(failed)));
 
         if (roleId && !held.has(roleId)) {
-            await member.roles.add(roleId).catch(() => {});
+            await member.roles.add(roleId).catch(failed);
         }
+        return settled;
     } catch {
-        // Rank roles are best-effort; rating writes must not depend on Discord role APIs.
+        return false;
     }
 }
 
@@ -128,23 +147,52 @@ async function updateOneVOneRankRoles(changes, seasonId, client, guildId) {
 
 // The rank roles of the players the website rated (Recharged reports, CompetitiveRankRoleSync): the tick works off the
 // website's requests, one per player, with the player's best completed 1v1 rank of the season, as after a match futbot
-// rates itself. A request of a season no longer open is dropped: the season start wiped the roles. Discord failures
-// stay best effort, as there.
-async function processRankRoleSyncs(client, guildId, { limit = 50 } = {}) {
-    const summary = { handled: 0, dropped: 0 };
+// rates itself. A request is deleted, by the Version it was read with, once its role is settled; one of a season no
+// longer open is dropped (the season start wiped the roles). A failed role change keeps its request, which is tried
+// again after a pause per player (1, 5, 15 minutes, then hourly). Three failures in a row end the run, and a run starts
+// no request after 30 s, so it never holds up the season transitions for long.
+async function processRankRoleSyncs(client, guildId, { limit = 50, now = Date.now } = {}) {
+    const summary = { handled: 0, dropped: 0, failed: 0 };
     if (!client || !guildId) return summary;
     const requests = await dao.getPendingRankRoleSyncs(limit);
+    if (requests.length < limit) forgetSettledRankRoleRetries(requests);
+    const startedAt = now();
+    let failuresInARow = 0;
     for (const request of requests) {
+        if (now() - startedAt >= RANK_ROLE_RUN_BUDGET_MS) break;
+        const retry = rankRoleRetries.get(request.PlayerId);
+        if (retry && retry.notBefore > now()) continue;
         if (request.SeasonOpen && request.DiscordId) {
             const highestRank = await dao.getBestCompletedOneVOneRank(request.PlayerId, request.SeasonId);
-            await assignCompRankRoles(client, guildId, request.DiscordId, highestRank);
+            if (!(await assignCompRankRoles(client, guildId, request.DiscordId, highestRank))) {
+                const tries = (retry?.tries ?? 0) + 1;
+                const pause = RANK_ROLE_RETRY_MS[Math.min(tries, RANK_ROLE_RETRY_MS.length) - 1];
+                rankRoleRetries.set(request.PlayerId, { tries, notBefore: now() + pause });
+                summary.failed += 1;
+                failuresInARow += 1;
+                if (failuresInARow >= RANK_ROLE_FAILURES_TO_STOP) break;
+                continue;
+            }
             summary.handled += 1;
         } else {
             summary.dropped += 1;
         }
+        failuresInARow = 0;
+        rankRoleRetries.delete(request.PlayerId);
         await dao.deleteRankRoleSync({ playerId: request.PlayerId, version: request.Version });
     }
+    if (summary.failed) {
+        console.warn(`[CompetitiveRating] Rank roles: ${summary.failed} not given (Discord or database failed), kept for a retry`);
+    }
     return summary;
+}
+
+// Forgets the retry pauses of players without a request any more; only with every request read (fewer than the limit).
+function forgetSettledRankRoleRetries(requests) {
+    const waiting = new Set(requests.map(request => request.PlayerId));
+    for (const playerId of rankRoleRetries.keys()) {
+        if (!waiting.has(playerId)) rankRoleRetries.delete(playerId);
+    }
 }
 
 function scheduleOneVOneRankRoleUpdate(changes, seasonId, client, guildId) {
@@ -377,6 +425,7 @@ module.exports = {
     recoverPendingCompetitiveWhrSync,
     processRankRoleSyncs,
     __private: {
-        buildRollbackVerification
+        buildRollbackVerification,
+        resetRankRoleRetries: () => rankRoleRetries.clear()
     }
 };

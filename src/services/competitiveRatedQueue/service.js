@@ -247,12 +247,15 @@ function scheduleCompetitiveWhrRunner(client, failureEvent) {
 }
 
 // The website rates Recharged RANKED reports itself (its ADR 0019) and asks for the players' rank roles in
-// CompetitiveRankRoleSync. The season transitions and those requests run one at a time, whether the tick, the
-// start-up, /ratedsetup or /ratedreset starts them, so a season start's role wipe always finishes before roles are
-// given again. The requests run detached: Discord's speed never holds up the tick's queue work, and one run at most
-// waits in line. The website's rating and the transitions keep apart through the season transition app lock.
+// CompetitiveRankRoleSync. The season transitions and those requests run one at a time, in one line, whether the tick,
+// the start-up, /ratedsetup or /ratedreset starts them, so a season start's role wipe always finishes before roles are
+// given again. Discord never holds up the tick: the requests run detached, and while a run waits or runs, the
+// transitions take their place in line right behind it without being waited for. At most one run and one transitions
+// job wait in line. The website's rating and the transitions keep apart through the season transition app lock.
 let seasonWorkTail = Promise.resolve();
+let rankRoleRunsInLine = 0;
 let rankRoleSyncWaiting = false;
+let transitionsInLine = null;
 
 function runSeasonWork(work) {
     const run = seasonWorkTail.then(work);
@@ -260,15 +263,31 @@ function runSeasonWork(work) {
     return run;
 }
 
+// The season transitions in line: resolves when they are done, or at once while a rank role run holds the line. A
+// failure goes to onFailure (of the call that put them in line) and never rejects.
+function runSeasonTransitions(client, onFailure) {
+    const waitForThem = rankRoleRunsInLine === 0;
+    if (!transitionsInLine) {
+        transitionsInLine = runSeasonWork(async () => {
+            transitionsInLine = null;
+            await handleAutomaticSeasonTransitions(client);
+        }).catch(onFailure);
+    }
+    return waitForThem ? transitionsInLine : Promise.resolve();
+}
+
 function syncRequestedRankRoles(client, failureEvent) {
     if (rankRoleSyncWaiting) return seasonWorkTail;
     rankRoleSyncWaiting = true;
+    rankRoleRunsInLine += 1;
     return runSeasonWork(async () => {
         rankRoleSyncWaiting = false;
         try {
             await processRankRoleSyncs(client, UTIL_CONSTANTS.GUILD_ID);
         } catch (error) {
             logBackgroundJobError(client, failureEvent, error);
+        } finally {
+            rankRoleRunsInLine -= 1;
         }
     });
 }
@@ -291,9 +310,7 @@ function pruneReportableMatches(now) {
 async function tick(client) {
     const now = Date.now();
     pruneReportableMatches(now);
-    await runSeasonWork(() => handleAutomaticSeasonTransitions(client)).catch(error => {
-        logBackgroundJobError(client, 'season.transition_failed', error);
-    });
+    await runSeasonTransitions(client, error => logBackgroundJobError(client, 'season.transition_failed', error));
     syncRequestedRankRoles(client, 'rank_roles.sync_failed');
 
     const searches = [...state.activeSearchesById.values()];
@@ -388,12 +405,10 @@ async function ensureCompetitiveRatedQueue(client) {
     for (const meta of state.panelMetaByChannelId.values()) {
         meta.channelLockApplied = false;
     }
-    try {
-        await runSeasonWork(() => handleAutomaticSeasonTransitions(client));
-    } catch (err) {
+    await runSeasonTransitions(client, err => {
         console.error(`[RatedQueue] Season transition recovery failed: ${err.message}`);
         logBackgroundJobError(client, 'season.transition_recovery_failed', err);
-    }
+    });
     syncRequestedRankRoles(client, 'rank_roles.sync_recovery_failed');
     try {
         await reconcileAllPanels(client);
@@ -498,7 +513,9 @@ async function resetCompetitiveRatedQueue(client) {
 
 function __resetState() {
     seasonWorkTail = Promise.resolve();
+    rankRoleRunsInLine = 0;
     rankRoleSyncWaiting = false;
+    transitionsInLine = null;
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
