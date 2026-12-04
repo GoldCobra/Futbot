@@ -51,7 +51,7 @@ GitHub Actions runs the same checks (`npm ci`, lint, tests on Node 24) on every 
 | `src/services/competitiveRating.js` | Match results (ELO), rollback, rank roles, season lookups |
 | `src/services/competitiveWhrRunner.js`, `wholeHistoryRating.js` | Whole History Rating of the legacy 1v1 history |
 | `src/services/manualReport.js` | `/report1v1` and `/report2v2` |
-| `src/services/rechargedReports.js` | Recharged RANKED reports (the website API's `ExternalMatchReport`) rated as MSC 1v1 matches by one loop, about a second after they arrive, under one lock with the season transitions; `RECHARGED_REPORTS_ENABLED=false` switches it off |
+| `src/services/competitiveRating.js` `processRankRoleSyncs` | Recharged RANKED reports are rated by the website (its ADR 0019); the tick gives the players the rank roles the website asks for in `CompetitiveRankRoleSync` |
 | `src/db/sqlClient.js` | Connection pool, retries of transient errors, circuit breaker |
 | `src/db/connectionHealth.js` | Database reachability from query outcomes (outage start and end) |
 | `src/db/requests.js`, `src/db/errors.js` | Shared request helpers; `RatedMatchStateError` for writes that can never succeed |

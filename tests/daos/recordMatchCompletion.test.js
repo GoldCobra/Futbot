@@ -38,7 +38,8 @@ function existingChange(participant, outcome) {
     };
 }
 
-function createTransaction({ status = 'active', existingChanges = [] } = {}) {
+// The match's stored game decides its placement rules: SMS (2) has futbot's standard placement, MSC (1) 1v1 its own.
+function createTransaction({ status = 'active', existingChanges = [], gameId = 2 } = {}) {
     const queries = [];
     const transaction = {
         queries,
@@ -55,7 +56,7 @@ function createTransaction({ status = 'active', existingChanges = [] } = {}) {
                 async query(query) {
                     queries.push({ query, inputs });
                     if (query.includes('SELECT TOP 1 Id, SeasonId, GameId, ModeCode, Status')) {
-                        return { recordset: [{ Id: 500, SeasonId: 3, GameId: 1, ModeCode: '1v1', Status: status }] };
+                        return { recordset: [{ Id: 500, SeasonId: 3, GameId: gameId, ModeCode: '1v1', Status: status }] };
                     }
                     if (query.includes('rmp.Id AS RatedMatchParticipantId')) {
                         return { recordset: PARTICIPANTS };
@@ -82,7 +83,7 @@ function completion(overrides = {}) {
         ratedMatchId: 500,
         matchCode: 'm-500',
         seasonId: 3,
-        gameType: 1,
+        gameType: 2,
         mode: '1v1',
         winnerTeamNumber: 1,
         team1Score: 2,
@@ -230,5 +231,23 @@ describe('competitiveRatingDao.recordMatchCompletion', () => {
         expect(mockTransaction.rollback).toHaveBeenCalledTimes(1);
         // The completed status is only written after the ratings, so it was never reached.
         expect(writeQueries(mockTransaction).some(query => query.includes("SET Status = 'completed'"))).toBe(false);
+    });
+    test('MSC 1v1 placement: new rows start at 1000, K falls from 200, placement never lifts a rating above 1500', async () => {
+        const dao = new CompetitiveRatingDao();
+        stubRatingHelpers(dao);
+        dao._getOrCreateRatingForUpdate.mockImplementation(async (transaction, { playerId }) => (playerId === 11
+            ? { Id: 110, Elo: 1480, RankNumber: 0, PlacementPlayed: 3, PlacementComplete: false, PeakElo: 1480, PeakRankNumber: 0 }
+            : { Id: 220, Elo: 1800, RankNumber: 17, PlacementPlayed: 5, PlacementComplete: true, PeakElo: 1800, PeakRankNumber: 17 }));
+        mockTransaction = createTransaction({ gameId: 1 });
+
+        const changes = await dao.recordMatchCompletion(completion({ gameType: 1 }), calculateCompetitiveEloDelta);
+
+        // A player's first MSC 1v1 rating row of the season starts at 1000.
+        expect(dao._getOrCreateRatingForUpdate.mock.calls.map(call => call[1].defaultRating)).toEqual([1000, 1000]);
+        // 1480 in the 4th placement match (K 125) beats a placed 1800: +108 would pass the cap, which stops it at 1500.
+        expect(changes[0].eloAfter).toBe(1500);
+        // The placed loser keeps the normal K band (32 above 1750), no cap.
+        const expected = 1 / (1 + Math.pow(10, (1480 - 1800) / 400));
+        expect(changes[1].eloAfter).toBe(1800 + 32 * (0 - expected));
     });
 });

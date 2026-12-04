@@ -177,6 +177,7 @@ jest.mock('../../src/services/competitiveRating', () => ({
     getDefaultCompetitiveRating: (...args) => mockGetDefaultCompetitiveRating(...args),
     getSeasonQueueAvailability: (...args) => mockGetSeasonQueueAvailability(...args),
     recoverPendingCompetitiveWhrSync: jest.fn(async () => []),
+    processRankRoleSyncs: jest.fn(async () => ({ handled: 0, dropped: 0 })),
     beginDueSeasonEnding: jest.fn(async () => null),
     finalizeDueEndingSeason: jest.fn(async () => null),
     activateDueSeason: jest.fn(async () => null)

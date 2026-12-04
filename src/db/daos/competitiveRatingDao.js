@@ -1,7 +1,13 @@
 const { executeQuery, getPool, sql } = require('../sqlClient');
 const { runRequest } = require('../requests');
 const { RatedMatchStateError } = require('../errors');
-const { competitiveTable, PLACEMENT_GAMES_REQUIRED } = require('../../utils/competitiveConstants');
+const {
+    competitiveTable,
+    PLACEMENT_GAMES_REQUIRED,
+    MSC_GAME_ID,
+    getPlacementRules,
+    applyRatingBounds
+} = require('../../utils/competitiveConstants');
 const {
     advanceRewardProgress,
     createInitialRewardProgress,
@@ -34,7 +40,9 @@ const T = {
     rewardEarned: competitiveTable('CompetitiveSeasonRewardEarned'),
     awardResult: competitiveTable('CompetitiveSeasonAwardResult'),
     awardResultPlayer: competitiveTable('CompetitiveSeasonAwardResultPlayer'),
-    leaderboard: competitiveTable('CompetitiveLeaderboard')
+    leaderboard: competitiveTable('CompetitiveLeaderboard'),
+    externalReport: competitiveTable('ExternalMatchReport'),
+    rankRoleSync: competitiveTable('CompetitiveRankRoleSync')
 };
 
 const SEASON_END_GRACE_MINUTES = 60;
@@ -607,6 +615,30 @@ class CompetitiveRatingDao {
         return result.recordset[0]?.RankNumber ?? 1;
     }
 
+    // The website's rank role requests (CompetitiveRankRoleSync): one row per player, its latest request, oldest first,
+    // with the player's Discord id and whether the request's season is still open.
+    async getPendingRankRoleSyncs(limit = 50) {
+        const result = await executeQuery(
+            `SELECT TOP (@limit) sync.PlayerId, sync.SeasonId, sync.Version, player.DiscordID AS DiscordId,
+                    CASE WHEN season.LifecycleStatus IN ('active', 'ending') THEN 1 ELSE 0 END AS SeasonOpen
+             FROM ${T.rankRoleSync} sync
+             LEFT JOIN dbo.Player player ON player.ID = sync.PlayerId
+             LEFT JOIN ${T.season} season ON season.Id = sync.SeasonId
+             ORDER BY sync.RequestedAtUtc ASC, sync.PlayerId ASC`,
+            { limit }
+        );
+        return result.recordset;
+    }
+
+    // Deletes a request only as it was read: a newer request of the player (a new Version) stays for the next run.
+    async deleteRankRoleSync({ playerId, version }) {
+        const result = await executeQuery(
+            `DELETE FROM ${T.rankRoleSync} WHERE PlayerId = @playerId AND Version = @version`,
+            { playerId, version: [sql.Binary(8), version] }
+        );
+        return (result.rowsAffected?.[0] ?? 0) === 1;
+    }
+
     async getBestCompletedOneVOneRank(playerId, seasonId) {
         const result = await executeQuery(
             `SELECT COALESCE(MAX(CASE
@@ -706,6 +738,7 @@ class CompetitiveRatingDao {
             }
 
             const defaultRating = await this.getDefaultRating(transaction);
+            const rules = getPlacementRules(resolvedGameType, resolvedMode);
             const ratingRows = [];
             for (const participant of participants) {
                 const rating = await this._getOrCreateRatingForUpdate(transaction, {
@@ -713,7 +746,7 @@ class CompetitiveRatingDao {
                     playerId: participant.PlayerId,
                     gameType: resolvedGameType,
                     mode: resolvedMode,
-                    defaultRating
+                    defaultRating: rules.startElo ?? defaultRating
                 });
                 ratingRows.push({ participant, rating });
             }
@@ -737,8 +770,15 @@ class CompetitiveRatingDao {
                 const placementBefore = Number(rating.PlacementPlayed ?? 0);
                 const placementCompleteBefore = Boolean(rating.PlacementComplete);
                 const opponentTeamNumber = row.participant.TeamNumber === 1 ? 2 : 1;
-                const delta = calculateDelta(eloBefore, teamAverages.get(opponentTeamNumber), isWinner ? 1 : 0, !placementCompleteBefore);
-                const eloAfter = Math.max(eloBefore + delta, defaultRating);
+                const isPlacement = !placementCompleteBefore;
+                const delta = calculateDelta(
+                    eloBefore,
+                    teamAverages.get(opponentTeamNumber),
+                    isWinner ? 1 : 0,
+                    isPlacement,
+                    rules.k(placementBefore)
+                );
+                const eloAfter = applyRatingBounds(eloBefore, delta, { defaultRating, isPlacement, rules });
                 const placementAfter = nextPlacementPlayed(placementBefore);
                 const placementCompleteAfter = placementCompleteBefore || placementAfter >= PLACEMENT_GAMES_REQUIRED;
                 const rankAfter = placementCompleteAfter
@@ -1425,18 +1465,31 @@ class CompetitiveRatingDao {
             metricSuffix: 'wins'
         });
         insertedAwardResults += await this._insertBiggestUpsetAwards(transaction, partition);
-        insertedAwardResults += await this._insertMatchCountAward(transaction, partition, {
-            awardCode: 'CLUTCH_PLAYER',
-            condition: `(
-                CASE WHEN rm.WinnerTeamNumber = 1 THEN rm.Team2Score ELSE rm.Team1Score END
-            ) = rm.FirstTo - 1`,
-            metricSuffix: 'clutch wins'
-        });
+        // MSC is Recharged's RANKED, one game per match (owner, 2026-12-04): no Clutch Player, as every win would count,
+        // and a sweep is a win without a goal against (10-0), by the goals of the match's Recharged report.
+        const isMsc = Number(gameId) === MSC_GAME_ID;
+        if (!isMsc) {
+            insertedAwardResults += await this._insertMatchCountAward(transaction, partition, {
+                awardCode: 'CLUTCH_PLAYER',
+                condition: `(
+                    CASE WHEN rm.WinnerTeamNumber = 1 THEN rm.Team2Score ELSE rm.Team1Score END
+                ) = rm.FirstTo - 1`,
+                metricSuffix: 'clutch wins'
+            });
+        }
         insertedAwardResults += await this._insertMatchCountAward(transaction, partition, {
             awardCode: 'SWEEP_SPECIALIST',
-            condition: `rm.FirstTo > 1 AND (
-                CASE WHEN rm.WinnerTeamNumber = 1 THEN rm.Team2Score ELSE rm.Team1Score END
-            ) <= rm.FirstTo - 2`,
+            condition: isMsc
+                ? `EXISTS (
+                    SELECT 1
+                    FROM ${T.externalReport} report
+                    WHERE report.RatedMatchId = rm.Id
+                      AND (CASE WHEN rm.WinnerTeamNumber = 1 THEN report.Player2Goals ELSE report.Player1Goals END) = 0
+                      AND (CASE WHEN rm.WinnerTeamNumber = 1 THEN report.Player1Goals ELSE report.Player2Goals END) > 0
+                )`
+                : `rm.FirstTo > 1 AND (
+                    CASE WHEN rm.WinnerTeamNumber = 1 THEN rm.Team2Score ELSE rm.Team1Score END
+                ) <= rm.FirstTo - 2`,
             metricSuffix: 'sweeps'
         });
         insertedAwardResults += await this._insertMatchCountAward(transaction, partition, {
@@ -1966,6 +2019,7 @@ class CompetitiveRatingDao {
 
     async _rebuildRatingPartitionCore(transaction, { seasonId, gameId, mode, calculateDelta, writeFinalRewards = false }) {
         const defaultRating = await this.getDefaultRating(transaction);
+        const rules = getPlacementRules(gameId, mode);
         const thresholdsResult = await runRequest(
             transaction,
             `SELECT RankNumber, MinElo, IsActive
@@ -1990,7 +2044,7 @@ class CompetitiveRatingDao {
         const states = new Map();
         const ensureState = (playerId, base = null) => {
             if (!states.has(playerId)) {
-                const baseElo = toNumber(base?.EloBefore, defaultRating);
+                const baseElo = toNumber(base?.EloBefore, rules.startElo ?? defaultRating);
                 const baseRank = toNumber(base?.RankBefore, 0);
                 const basePlacement = toNumber(base?.PlacementBefore, 0);
                 states.set(playerId, {
@@ -2074,8 +2128,15 @@ class CompetitiveRatingDao {
                 const eloBefore = state.elo;
                 const rankBefore = state.rank;
                 const placementBefore = state.placementPlayed;
-                const delta = calculateDelta(eloBefore, teamAverages.get(opponentTeamNumber), isWinner ? 1 : 0, !state.placementComplete);
-                const eloAfter = Math.max(eloBefore + delta, defaultRating);
+                const isPlacement = !state.placementComplete;
+                const delta = calculateDelta(
+                    eloBefore,
+                    teamAverages.get(opponentTeamNumber),
+                    isWinner ? 1 : 0,
+                    isPlacement,
+                    rules.k(placementBefore)
+                );
+                const eloAfter = applyRatingBounds(eloBefore, delta, { defaultRating, isPlacement, rules });
                 const placementAfter = nextPlacementPlayed(placementBefore);
                 const placementCompleteAfter = state.placementComplete || placementAfter >= PLACEMENT_GAMES_REQUIRED;
                 const rankAfter = placementCompleteAfter

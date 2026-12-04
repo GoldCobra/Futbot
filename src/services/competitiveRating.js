@@ -12,9 +12,10 @@ let rankThresholdCache = {
     rows: null
 };
 
-function calculateCompetitiveEloDelta(myElo, opponentElo, score, isPlacement) {
+// placementK: K of a placement match by the partition's placement rules (getPlacementRules); 100 everywhere but MSC 1v1.
+function calculateCompetitiveEloDelta(myElo, opponentElo, score, isPlacement, placementK = getKFactor(myElo, true)) {
     const expected = 1 / (1 + Math.pow(10, (opponentElo - myElo) / ELO_DIVISOR));
-    return getKFactor(myElo, isPlacement) * (score - expected);
+    return (isPlacement ? placementK : getKFactor(myElo, false)) * (score - expected);
 }
 
 async function getCachedRankThresholds({ force = false } = {}) {
@@ -120,6 +121,27 @@ async function updateOneVOneRankRoles(changes, seasonId, client, guildId) {
         const highestRank = await dao.getBestCompletedOneVOneRank(playerId, seasonId);
         await assignCompRankRoles(client, guildId, discordId, highestRank);
     }));
+}
+
+// The rank roles of the players the website rated (Recharged reports, CompetitiveRankRoleSync): the tick works off the
+// website's requests, one per player, with the player's best completed 1v1 rank of the season, as after a match futbot
+// rates itself. A request of a season no longer open is dropped: the season start wiped the roles. Discord failures
+// stay best effort, as there.
+async function processRankRoleSyncs(client, guildId, { limit = 50 } = {}) {
+    const summary = { handled: 0, dropped: 0 };
+    if (!client || !guildId) return summary;
+    const requests = await dao.getPendingRankRoleSyncs(limit);
+    for (const request of requests) {
+        if (request.SeasonOpen && request.DiscordId) {
+            const highestRank = await dao.getBestCompletedOneVOneRank(request.PlayerId, request.SeasonId);
+            await assignCompRankRoles(client, guildId, request.DiscordId, highestRank);
+            summary.handled += 1;
+        } else {
+            summary.dropped += 1;
+        }
+        await dao.deleteRankRoleSync({ playerId: request.PlayerId, version: request.Version });
+    }
+    return summary;
 }
 
 function scheduleOneVOneRankRoleUpdate(changes, seasonId, client, guildId) {
@@ -350,6 +372,7 @@ module.exports = {
     rebuildRatingPartition,
     scheduleCompetitiveWhrSync,
     recoverPendingCompetitiveWhrSync,
+    processRankRoleSyncs,
     __private: {
         buildRollbackVerification
     }

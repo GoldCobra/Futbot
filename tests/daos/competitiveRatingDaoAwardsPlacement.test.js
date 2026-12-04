@@ -91,3 +91,36 @@ describe('season awards require a finished placement', () => {
         expect(upset).toContain('placed.ModeCode = @mode');
     });
 });
+
+describe('MSC season awards follow Recharged (one game per match)', () => {
+    beforeEach(() => {
+        mockTransaction = createTransactionMock();
+    });
+
+    const matchCountQueries = () => mockTransaction.calls
+        .map(call => call.query)
+        .filter(query => query.includes('GROUP BY crc.PlayerId'));
+
+    it('has no Clutch Player in MSC and counts a sweep only for a win without a goal against', async () => {
+        const dao = new CompetitiveRatingDao();
+        await dao._rebuildAwardPartition(mockTransaction, { seasonId: 4, gameId: 1, mode: '1v1' });
+
+        const queries = matchCountQueries();
+        // Sweep and Comeback King only.
+        expect(queries).toHaveLength(2);
+        expect(queries.some(query => query.includes('= rm.FirstTo - 1'))).toBe(false);
+        const sweep = queries.find(query => query.includes('ExternalMatchReport'));
+        expect(sweep).toMatch(/report\.RatedMatchId = rm\.Id/);
+        expect(sweep).toMatch(/THEN report\.Player2Goals ELSE report\.Player1Goals END\) = 0/);
+    });
+
+    it('keeps Clutch Player and the game-based sweep everywhere else', async () => {
+        const dao = new CompetitiveRatingDao();
+        await dao._rebuildAwardPartition(mockTransaction, { seasonId: 4, gameId: 2, mode: '1v1' });
+
+        const queries = matchCountQueries();
+        expect(queries).toHaveLength(3);
+        expect(queries.some(query => query.includes('= rm.FirstTo - 1'))).toBe(true);
+        expect(queries.some(query => query.includes('ExternalMatchReport'))).toBe(false);
+    });
+});

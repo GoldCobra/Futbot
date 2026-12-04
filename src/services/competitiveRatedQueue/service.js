@@ -1,6 +1,6 @@
-const { recoverPendingCompetitiveWhrSync } = require('../competitiveRating');
+const { processRankRoleSyncs, recoverPendingCompetitiveWhrSync } = require('../competitiveRating');
 const { runPendingCompetitiveWhrRunner } = require('../competitiveWhrRunner');
-const { runRechargedExclusive, startRechargedReportLoop, stopRechargedReportLoop } = require('../rechargedReports');
+const UTIL_CONSTANTS = require('../../utils/constants');
 const RatedMatchDao = require('../../db/daos/ratedMatchDao');
 const ratedMatchDao = new RatedMatchDao();
 const { CANCELLED_THREAD_PREFIX, CONFIG } = require('./constants');
@@ -246,18 +246,13 @@ function scheduleCompetitiveWhrRunner(client, failureEvent) {
     return competitiveWhrRunInFlight;
 }
 
-// Recharged RANKED reports (services/rechargedReports.js) are rated by their own loop, about a second
-// after they arrive. It shares a lock with the tick's season transitions, so no season is finalized
-// while a report is being rated. A report that fails is logged here once, a failed run like any
-// other background job.
-function startRechargedReports(client) {
-    startRechargedReportLoop({
-        client,
-        onReportFailed: (report, error) => logRatedError(client, { all: true }, 'recharged.report_failed', error, {
-            report: report.Id,
-            matchId: report.ExternalMatchId
-        }),
-        onRunFailed: error => logBackgroundJobError(client, 'recharged.reports_failed', error)
+// The website rates Recharged RANKED reports itself (its ADR 0019) and asks for the players' rank roles in
+// CompetitiveRankRoleSync; the tick works those requests off right after the season transitions, so a request never
+// lands between a season start's role wipe and the new season. The website's rating and the transitions keep apart
+// through the database's season transition app lock.
+function syncRequestedRankRoles(client, failureEvent) {
+    return processRankRoleSyncs(client, UTIL_CONSTANTS.GUILD_ID).catch(error => {
+        logBackgroundJobError(client, failureEvent, error);
     });
 }
 
@@ -279,9 +274,10 @@ function pruneReportableMatches(now) {
 async function tick(client) {
     const now = Date.now();
     pruneReportableMatches(now);
-    await runRechargedExclusive(() => handleAutomaticSeasonTransitions(client)).catch(error => {
+    await handleAutomaticSeasonTransitions(client).catch(error => {
         logBackgroundJobError(client, 'season.transition_failed', error);
     });
+    await syncRequestedRankRoles(client, 'rank_roles.sync_failed');
 
     const searches = [...state.activeSearchesById.values()];
     for (const search of searches) {
@@ -376,13 +372,12 @@ async function ensureCompetitiveRatedQueue(client) {
         meta.channelLockApplied = false;
     }
     try {
-        await runRechargedExclusive(() => handleAutomaticSeasonTransitions(client));
+        await handleAutomaticSeasonTransitions(client);
     } catch (err) {
         console.error(`[RatedQueue] Season transition recovery failed: ${err.message}`);
         logBackgroundJobError(client, 'season.transition_recovery_failed', err);
     }
-    // Right after the start-up season transitions: the reports' loop needs nothing else of the start-up.
-    startRechargedReports(client);
+    await syncRequestedRankRoles(client, 'rank_roles.sync_recovery_failed');
     try {
         await reconcileAllPanels(client);
     } catch (err) {
@@ -417,12 +412,7 @@ async function ensureCompetitiveRatedQueue(client) {
 // the dropped matches are cancelled ('staff_reset') so they do not stay active until season end.
 // Shutdown (SIGTERM from docker compose): stops the queue's timers, sends buffered log lines and
 // saves the runtime state one last time, so the restarted bot resumes from the latest state.
-// The Recharged reports' run in progress ends after its current report; shutdown saves the queue's
-// state first and then gives that report RECHARGED_STOP_WAIT_MS at most, within its own 10 s limit.
-const RECHARGED_STOP_WAIT_MS = 5000;
-
 async function stopCompetitiveRatedQueue() {
-    const rechargedStopped = stopRechargedReportLoop();
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
@@ -432,15 +422,6 @@ async function stopCompetitiveRatedQueue() {
     await flushRuntimeLogs().catch(() => {});
     clearRuntimeLogTimers();
     await flushRuntimeStatePersist('shutdown');
-    let waitTimer = null;
-    await Promise.race([
-        rechargedStopped,
-        new Promise(resolve => {
-            waitTimer = setTimeout(resolve, RECHARGED_STOP_WAIT_MS);
-            waitTimer.unref?.();
-        })
-    ]);
-    clearTimeout(waitTimer);
 }
 
 async function resetCompetitiveRatedQueue(client) {
@@ -499,7 +480,6 @@ async function resetCompetitiveRatedQueue(client) {
 }
 
 function __resetState() {
-    stopRechargedReportLoop();
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;

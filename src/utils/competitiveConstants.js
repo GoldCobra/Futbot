@@ -18,6 +18,30 @@ function getKFactor(elo, isPlacement) {
     return K_TITAN;
 }
 
+// How a partition's unplaced players start and move until their placement matches are played. Everywhere but MSC 1v1:
+// start at the default rating (rank 0's MinElo), K 100, no cap. MSC 1v1 (Recharged; owner, 2026-12-04): start in the
+// middle of the ladder (1000), K 200/175/150/125/100 by the placement matches played before the match, and placement
+// alone never lifts a rating above 1500 (Diamond I). The website rates Recharged reports with the same rules
+// (apps/api/src/modules/competitive/rating.ts); both must stay equal, because a rollback here recomputes its rows.
+const MSC_GAME_ID = 1;
+const STANDARD_PLACEMENT = Object.freeze({ startElo: null, k: () => K_PLACEMENT, cap: null });
+const MSC_ONE_V_ONE_PLACEMENT = Object.freeze({
+    startElo: 1000,
+    k: placementBefore => 200 - 25 * placementBefore,
+    cap: 1500
+});
+
+function getPlacementRules(gameId, mode) {
+    return Number(gameId) === MSC_GAME_ID && mode === '1v1' ? MSC_ONE_V_ONE_PLACEMENT : STANDARD_PLACEMENT;
+}
+
+// A rating after one match, live and in a rebuild alike: the floor at the default rating, and during placement the
+// rules' cap (a rating already above it is not lowered by the cap).
+function applyRatingBounds(eloBefore, delta, { defaultRating, isPlacement, rules }) {
+    const floored = Math.max(eloBefore + delta, defaultRating);
+    return isPlacement && rules.cap !== null ? Math.min(floored, Math.max(rules.cap, eloBefore)) : floored;
+}
+
 function quoteSqlIdentifier(identifier) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(identifier)) {
         throw new Error(`Invalid SQL identifier: ${identifier}`);
@@ -84,6 +108,11 @@ module.exports = {
     COMPETITIVE_DB_SCHEMA,
     competitiveTable,
     getKFactor,
+    MSC_GAME_ID,
+    STANDARD_PLACEMENT,
+    MSC_ONE_V_ONE_PLACEMENT,
+    getPlacementRules,
+    applyRatingBounds,
     COMP_RANK_EMOJIS,
     COMP_RANK_NAMES
 };
