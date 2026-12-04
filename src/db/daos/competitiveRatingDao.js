@@ -5,6 +5,7 @@ const {
     competitiveTable,
     PLACEMENT_GAMES_REQUIRED,
     MSC_GAME_ID,
+    RECHARGED_FIRST_SEASON_ID,
     getPlacementRules,
     applyRatingBounds
 } = require('../../utils/competitiveConstants');
@@ -738,7 +739,7 @@ class CompetitiveRatingDao {
             }
 
             const defaultRating = await this.getDefaultRating(transaction);
-            const rules = getPlacementRules(resolvedGameType, resolvedMode);
+            const rules = getPlacementRules(resolvedGameType, resolvedMode, resolvedSeasonId);
             const ratingRows = [];
             for (const participant of participants) {
                 const rating = await this._getOrCreateRatingForUpdate(transaction, {
@@ -1465,10 +1466,15 @@ class CompetitiveRatingDao {
             metricSuffix: 'wins'
         });
         insertedAwardResults += await this._insertBiggestUpsetAwards(transaction, partition);
-        // MSC is Recharged's RANKED, one game per match (owner, 2026-12-04): no Clutch Player, as every win would count,
-        // and a sweep is a win without a goal against (10-0), by the goals of the match's Recharged report.
-        const isMsc = Number(gameId) === MSC_GAME_ID;
-        if (!isMsc) {
+        // MSC 1v1 from the first Recharged season on is Recharged's RANKED, one game per match (owner, 2026-12-04): no
+        // Clutch Player, as every win would count, and a sweep is a win without a goal against (10-0), by the goals of the
+        // match's Recharged report. Older seasons, MSC 2v2 and the other games keep the game-based rules. The report is
+        // read without range locks: finalization is SERIALIZABLE, and a rated report never changes, so new reports the
+        // website stores meanwhile are not held up.
+        const isRechargedPartition = Number(gameId) === MSC_GAME_ID
+            && mode === '1v1'
+            && Number(seasonId) >= RECHARGED_FIRST_SEASON_ID;
+        if (!isRechargedPartition) {
             insertedAwardResults += await this._insertMatchCountAward(transaction, partition, {
                 awardCode: 'CLUTCH_PLAYER',
                 condition: `(
@@ -1479,10 +1485,10 @@ class CompetitiveRatingDao {
         }
         insertedAwardResults += await this._insertMatchCountAward(transaction, partition, {
             awardCode: 'SWEEP_SPECIALIST',
-            condition: isMsc
+            condition: isRechargedPartition
                 ? `EXISTS (
                     SELECT 1
-                    FROM ${T.externalReport} report
+                    FROM ${T.externalReport} report WITH (READCOMMITTEDLOCK)
                     WHERE report.RatedMatchId = rm.Id
                       AND (CASE WHEN rm.WinnerTeamNumber = 1 THEN report.Player2Goals ELSE report.Player1Goals END) = 0
                       AND (CASE WHEN rm.WinnerTeamNumber = 1 THEN report.Player1Goals ELSE report.Player2Goals END) > 0
@@ -2019,7 +2025,7 @@ class CompetitiveRatingDao {
 
     async _rebuildRatingPartitionCore(transaction, { seasonId, gameId, mode, calculateDelta, writeFinalRewards = false }) {
         const defaultRating = await this.getDefaultRating(transaction);
-        const rules = getPlacementRules(gameId, mode);
+        const rules = getPlacementRules(gameId, mode, seasonId);
         const thresholdsResult = await runRequest(
             transaction,
             `SELECT RankNumber, MinElo, IsActive

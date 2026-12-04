@@ -38,8 +38,9 @@ function existingChange(participant, outcome) {
     };
 }
 
-// The match's stored game decides its placement rules: SMS (2) has futbot's standard placement, MSC (1) 1v1 its own.
-function createTransaction({ status = 'active', existingChanges = [], gameId = 2 } = {}) {
+// The match's stored game and season decide its placement rules: SMS (2) has futbot's standard placement, MSC (1) 1v1
+// its own from Chill Season 2026 (season 4) on.
+function createTransaction({ status = 'active', existingChanges = [], gameId = 2, seasonId = 3 } = {}) {
     const queries = [];
     const transaction = {
         queries,
@@ -56,7 +57,7 @@ function createTransaction({ status = 'active', existingChanges = [], gameId = 2
                 async query(query) {
                     queries.push({ query, inputs });
                     if (query.includes('SELECT TOP 1 Id, SeasonId, GameId, ModeCode, Status')) {
-                        return { recordset: [{ Id: 500, SeasonId: 3, GameId: gameId, ModeCode: '1v1', Status: status }] };
+                        return { recordset: [{ Id: 500, SeasonId: seasonId, GameId: gameId, ModeCode: '1v1', Status: status }] };
                     }
                     if (query.includes('rmp.Id AS RatedMatchParticipantId')) {
                         return { recordset: PARTICIPANTS };
@@ -238,9 +239,9 @@ describe('competitiveRatingDao.recordMatchCompletion', () => {
         dao._getOrCreateRatingForUpdate.mockImplementation(async (transaction, { playerId }) => (playerId === 11
             ? { Id: 110, Elo: 1480, RankNumber: 0, PlacementPlayed: 3, PlacementComplete: false, PeakElo: 1480, PeakRankNumber: 0 }
             : { Id: 220, Elo: 1800, RankNumber: 17, PlacementPlayed: 5, PlacementComplete: true, PeakElo: 1800, PeakRankNumber: 17 }));
-        mockTransaction = createTransaction({ gameId: 1 });
+        mockTransaction = createTransaction({ gameId: 1, seasonId: 4 });
 
-        const changes = await dao.recordMatchCompletion(completion({ gameType: 1 }), calculateCompetitiveEloDelta);
+        const changes = await dao.recordMatchCompletion(completion({ gameType: 1, seasonId: 4 }), calculateCompetitiveEloDelta);
 
         // A player's first MSC 1v1 rating row of the season starts at 1000.
         expect(dao._getOrCreateRatingForUpdate.mock.calls.map(call => call[1].defaultRating)).toEqual([1000, 1000]);

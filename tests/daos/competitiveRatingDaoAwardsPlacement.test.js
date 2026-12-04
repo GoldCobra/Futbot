@@ -92,7 +92,7 @@ describe('season awards require a finished placement', () => {
     });
 });
 
-describe('MSC season awards follow Recharged (one game per match)', () => {
+describe('MSC season awards follow Recharged (one game per match) from its first season', () => {
     beforeEach(() => {
         mockTransaction = createTransactionMock();
     });
@@ -101,7 +101,7 @@ describe('MSC season awards follow Recharged (one game per match)', () => {
         .map(call => call.query)
         .filter(query => query.includes('GROUP BY crc.PlayerId'));
 
-    it('has no Clutch Player in MSC and counts a sweep only for a win without a goal against', async () => {
+    it('has no Clutch Player in MSC 1v1 from Chill 2026 on and counts a sweep only for a win without a goal against', async () => {
         const dao = new CompetitiveRatingDao();
         await dao._rebuildAwardPartition(mockTransaction, { seasonId: 4, gameId: 1, mode: '1v1' });
 
@@ -110,13 +110,19 @@ describe('MSC season awards follow Recharged (one game per match)', () => {
         expect(queries).toHaveLength(2);
         expect(queries.some(query => query.includes('= rm.FirstTo - 1'))).toBe(false);
         const sweep = queries.find(query => query.includes('ExternalMatchReport'));
+        // Finalization is SERIALIZABLE: the report is read without range locks, so the website keeps storing reports.
+        expect(sweep).toMatch(/ExternalMatchReport\] report WITH \(READCOMMITTEDLOCK\)|ExternalMatchReport report WITH \(READCOMMITTEDLOCK\)/);
         expect(sweep).toMatch(/report\.RatedMatchId = rm\.Id/);
         expect(sweep).toMatch(/THEN report\.Player2Goals ELSE report\.Player1Goals END\) = 0/);
     });
 
-    it('keeps Clutch Player and the game-based sweep everywhere else', async () => {
+    it.each([
+        ['an older MSC season', { seasonId: 3, gameId: 1, mode: '1v1' }],
+        ['MSC 2v2', { seasonId: 4, gameId: 1, mode: '2v2' }],
+        ['another game', { seasonId: 4, gameId: 2, mode: '1v1' }]
+    ])('keeps Clutch Player and the game-based sweep in %s', async (_label, partition) => {
         const dao = new CompetitiveRatingDao();
-        await dao._rebuildAwardPartition(mockTransaction, { seasonId: 4, gameId: 2, mode: '1v1' });
+        await dao._rebuildAwardPartition(mockTransaction, partition);
 
         const queries = matchCountQueries();
         expect(queries).toHaveLength(3);

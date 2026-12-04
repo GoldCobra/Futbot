@@ -50,6 +50,32 @@ describe('competitiveRating rank role assignment', () => {
         jest.dontMock('../../src/db/daos/competitiveWhrSyncDao');
     });
 
+    it('makes no Discord call when the member already holds exactly the target role', async () => {
+        const { assignCompRankRoles } = loadServiceWithThresholds([
+            { RankNumber: 0, DiscordRoleId: 'role-unranked' },
+            { RankNumber: 3, DiscordRoleId: 'role-bronze-3' }
+        ]);
+        const { client, member } = createClientWithMember(['role-bronze-3', 'role-other']);
+
+        await assignCompRankRoles(client, 'guild-1', 'discord-1', 3);
+
+        expect(member.roles.remove).not.toHaveBeenCalled();
+        expect(member.roles.add).not.toHaveBeenCalled();
+    });
+
+    it('removes only the other rank roles and keeps a target role the member holds', async () => {
+        const { assignCompRankRoles } = loadServiceWithThresholds([
+            { RankNumber: 0, DiscordRoleId: 'role-unranked' },
+            { RankNumber: 3, DiscordRoleId: 'role-bronze-3' }
+        ]);
+        const { client, member, removed } = createClientWithMember(['role-unranked', 'role-bronze-3']);
+
+        await assignCompRankRoles(client, 'guild-1', 'discord-1', 3);
+
+        expect(removed).toEqual(['role-unranked']);
+        expect(member.roles.add).not.toHaveBeenCalled();
+    });
+
     it('does not add retired legacy rank role ids even if a threshold points at one', async () => {
         const CONSTANTS = require('../../src/utils/constants');
         const { assignCompRankRoles } = loadServiceWithThresholds([

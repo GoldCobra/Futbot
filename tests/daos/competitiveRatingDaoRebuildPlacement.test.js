@@ -96,3 +96,53 @@ describe('competitiveRatingDao partition rebuild', () => {
         ]);
     });
 });
+
+describe('competitiveRatingDao partition rebuild with the MSC 1v1 placement', () => {
+    function rebuildTransaction(seasonId, firstChanges) {
+        const queries = [];
+        const matches = [{ Id: 950, SeasonId: seasonId, GameType: 1, Mode: '1v1', WinnerTeamNumber: 1 }];
+        const participants = [
+            { RatedMatchParticipantId: 81, RatedMatchId: 950, PlayerId: 31, DiscordId: 'winner', TeamNumber: 1 },
+            { RatedMatchParticipantId: 82, RatedMatchId: 950, PlayerId: 32, DiscordId: 'loser', TeamNumber: 2 }
+        ];
+        return {
+            queries,
+            request() {
+                const inputs = {};
+                return {
+                    input(key, value) { inputs[key] = value; return this; },
+                    async query(query) {
+                        queries.push({ query, inputs });
+                        if (query.includes('SELECT RankNumber, MinElo, IsActive')) return { recordset: LADDER };
+                        if (query.includes('SELECT crc.*')) return { recordset: firstChanges };
+                        if (query.includes('WinnerTeamNumber, Team1Score, Team2Score')) return { recordset: matches };
+                        if (query.includes('rmp.Id AS RatedMatchParticipantId')) return { recordset: participants };
+                        return { recordset: [], rowsAffected: [1] };
+                    }
+                };
+            }
+        };
+    }
+
+    async function rebuiltElos(seasonId, startElo) {
+        const dao = new CompetitiveRatingDao();
+        jest.spyOn(dao, 'getDefaultRating').mockResolvedValue(500);
+        jest.spyOn(dao, '_rebuildRewardPartition').mockResolvedValue({ progressRowsTouched: 0, earnedRowsInserted: 0 });
+        const transaction = rebuildTransaction(seasonId, [
+            { RatedMatchId: 950, PlayerId: 31, EloBefore: startElo, RankBefore: 0, PlacementBefore: 0 },
+            { RatedMatchId: 950, PlayerId: 32, EloBefore: startElo, RankBefore: 0, PlacementBefore: 0 }
+        ]);
+        await dao._rebuildRatingPartitionCore(transaction, { seasonId, gameId: 1, mode: '1v1', calculateDelta: calculateCompetitiveEloDelta });
+        return transaction.queries
+            .filter(entry => /^\s*UPDATE/.test(entry.query) && entry.query.includes('CompetitiveRatingChange'))
+            .map(({ inputs }) => inputs.eloAfter);
+    }
+
+    it('replays Chill 2026 on with K 200 for the first placement match', async () => {
+        expect(await rebuiltElos(4, 1000)).toEqual([1100, 900]);
+    });
+
+    it('keeps the standard placement in older MSC seasons, so a rollback there changes nothing', async () => {
+        expect(await rebuiltElos(3, 500)).toEqual([550, 500]);
+    });
+});

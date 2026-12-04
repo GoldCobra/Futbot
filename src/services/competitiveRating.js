@@ -65,10 +65,13 @@ async function assignCompRankRoles(client, guildId, discordId, highestRank) {
         const member = await guild.members.fetch(discordId).catch(() => null);
         if (!member) return;
 
-        const toRemove = member.roles.cache.filter(role => compRoleIds.includes(role.id));
-        await Promise.all([...toRemove.values()].map(role => member.roles.remove(role).catch(() => {})));
+        // Only what differs: the other competitive rank roles go, the target comes if it is missing, and a member who
+        // holds exactly the target role costs no Discord call at all.
+        const held = member.roles.cache.filter(role => compRoleIds.includes(role.id));
+        const toRemove = [...held.values()].filter(role => role.id !== roleId);
+        await Promise.all(toRemove.map(role => member.roles.remove(role).catch(() => {})));
 
-        if (roleId) {
+        if (roleId && !held.has(roleId)) {
             await member.roles.add(roleId).catch(() => {});
         }
     } catch {

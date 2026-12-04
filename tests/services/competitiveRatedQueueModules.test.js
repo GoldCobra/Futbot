@@ -24,6 +24,7 @@ describe('competitiveRatedQueue internal modules', () => {
             '__runMatchmakingForTests',
             '__runRuntimeLogCleanupForTests',
             '__runSeasonTransitionsForTests',
+            '__seasonWorkForTests',
             '__seedStateForTests',
             '__tickForTests',
             'applyLoserChoice',

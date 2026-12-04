@@ -18,12 +18,16 @@ function getKFactor(elo, isPlacement) {
     return K_TITAN;
 }
 
-// How a partition's unplaced players start and move until their placement matches are played. Everywhere but MSC 1v1:
-// start at the default rating (rank 0's MinElo), K 100, no cap. MSC 1v1 (Recharged; owner, 2026-12-04): start in the
-// middle of the ladder (1000), K 200/175/150/125/100 by the placement matches played before the match, and placement
-// alone never lifts a rating above 1500 (Diamond I). The website rates Recharged reports with the same rules
-// (apps/api/src/modules/competitive/rating.ts); both must stay equal, because a rollback here recomputes its rows.
+// How a partition's unplaced players start and move until their placement matches are played. Everywhere but MSC 1v1
+// from the first Recharged season on: start at the default rating (rank 0's MinElo), K 100, no cap. MSC 1v1 from Chill
+// Season 2026 on (Recharged; owner, 2026-12-04): start in the middle of the ladder (1000), K 200/175/150/125/100 by the
+// placement matches played before the match, and placement alone never lifts a rating above 1500 (Diamond I). Older MSC
+// seasons keep the rules they were rated with, also in a rollback's rebuild. The website rates Recharged reports with
+// the same rules (apps/api/src/modules/competitive/rating.ts); both must stay equal, because a rollback here recomputes
+// its rows.
 const MSC_GAME_ID = 1;
+// Chill Season 2026, the first season whose MSC 1v1 matches are Recharged RANKED matches (best of 1, with goals).
+const RECHARGED_FIRST_SEASON_ID = 4;
 const STANDARD_PLACEMENT = Object.freeze({ startElo: null, k: () => K_PLACEMENT, cap: null });
 const MSC_ONE_V_ONE_PLACEMENT = Object.freeze({
     startElo: 1000,
@@ -31,8 +35,10 @@ const MSC_ONE_V_ONE_PLACEMENT = Object.freeze({
     cap: 1500
 });
 
-function getPlacementRules(gameId, mode) {
-    return Number(gameId) === MSC_GAME_ID && mode === '1v1' ? MSC_ONE_V_ONE_PLACEMENT : STANDARD_PLACEMENT;
+function getPlacementRules(gameId, mode, seasonId) {
+    return Number(gameId) === MSC_GAME_ID && mode === '1v1' && Number(seasonId) >= RECHARGED_FIRST_SEASON_ID
+        ? MSC_ONE_V_ONE_PLACEMENT
+        : STANDARD_PLACEMENT;
 }
 
 // A rating after one match, live and in a rebuild alike: the floor at the default rating, and during placement the
@@ -109,6 +115,7 @@ module.exports = {
     competitiveTable,
     getKFactor,
     MSC_GAME_ID,
+    RECHARGED_FIRST_SEASON_ID,
     STANDARD_PLACEMENT,
     MSC_ONE_V_ONE_PLACEMENT,
     getPlacementRules,

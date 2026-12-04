@@ -80,12 +80,48 @@ describe('the rated queue tick', () => {
         competitiveRatedQueue.__resetState();
     });
 
-    it('runs the season transitions, then the requested rank roles, then the rest', async () => {
-        await competitiveRatedQueue.__tickForTests(client);
+    const settle = () => competitiveRatedQueue.__seasonWorkForTests();
 
-        expect(mockCalls).toEqual(['season-ending', 'season-finalize', 'season-activate', 'rank-roles', 'whr-sync']);
+    it('runs the season transitions first, then the requested rank roles detached from the rest of the tick', async () => {
+        await competitiveRatedQueue.__tickForTests(client);
+        await settle();
+
+        expect(mockCalls.slice(0, 3)).toEqual(['season-ending', 'season-finalize', 'season-activate']);
+        expect(mockCalls).toEqual(expect.arrayContaining(['rank-roles', 'whr-sync']));
         const { processRankRoleSyncs } = require('../../src/services/competitiveRating');
         expect(processRankRoleSyncs).toHaveBeenCalledWith(client, CONSTANTS.GUILD_ID);
+    });
+
+    it('never waits for Discord: a slow rank role run does not hold up the tick', async () => {
+        const { processRankRoleSyncs } = require('../../src/services/competitiveRating');
+        let finish;
+        processRankRoleSyncs.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+
+        await competitiveRatedQueue.__tickForTests(client);
+
+        expect(mockCalls).toContain('whr-sync');
+        finish({ handled: 0, dropped: 0 });
+        await settle();
+    });
+
+    it('runs the next season transitions only after the rank role run before them', async () => {
+        const { processRankRoleSyncs } = require('../../src/services/competitiveRating');
+        let finish;
+        processRankRoleSyncs.mockImplementationOnce(() => new Promise(resolve => {
+            mockCalls.push('rank-roles:start');
+            finish = () => { mockCalls.push('rank-roles:end'); resolve({ handled: 1, dropped: 0 }); };
+        }));
+
+        await competitiveRatedQueue.__tickForTests(client);
+        mockCalls.length = 0;
+        const nextTick = competitiveRatedQueue.__tickForTests(client);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(mockCalls).not.toContain('season-ending');
+        finish();
+        await nextTick;
+
+        expect(mockCalls.indexOf('rank-roles:end')).toBeLessThan(mockCalls.indexOf('season-ending'));
+        await settle();
     });
 
     it('logs failed season transitions and still finishes the tick', async () => {
@@ -94,17 +130,19 @@ describe('the rated queue tick', () => {
         beginDueSeasonEnding.mockRejectedValueOnce(error);
 
         await competitiveRatedQueue.__tickForTests(client);
+        await settle();
 
         expect(mockLogRatedError).toHaveBeenCalledWith(client, { all: true }, 'season.transition_failed', error);
-        expect(mockCalls).toEqual(['rank-roles', 'whr-sync']);
+        expect(mockCalls).toEqual(expect.arrayContaining(['rank-roles', 'whr-sync']));
     });
 
-    it('logs a failed rank role run and still finishes the tick', async () => {
+    it('logs a failed rank role run', async () => {
         const { processRankRoleSyncs } = require('../../src/services/competitiveRating');
         const error = new Error('Invalid object name');
         processRankRoleSyncs.mockRejectedValueOnce(error);
 
         await competitiveRatedQueue.__tickForTests(client);
+        await settle();
 
         expect(mockLogRatedError).toHaveBeenCalledWith(client, { all: true }, 'rank_roles.sync_failed', error);
         expect(mockCalls).toContain('whr-sync');
@@ -114,6 +152,7 @@ describe('the rated queue tick', () => {
         // The start-up log cleanup finds no log threads in this client; that is not what this test is about.
         jest.spyOn(console, 'error').mockImplementation(() => {});
         await competitiveRatedQueue.ensureCompetitiveRatedQueue(client);
+        await settle();
 
         expect(mockCalls.slice(0, 4)).toEqual(['season-ending', 'season-finalize', 'season-activate', 'rank-roles']);
         await competitiveRatedQueue.stopCompetitiveRatedQueue();

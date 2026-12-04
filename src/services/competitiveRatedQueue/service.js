@@ -247,12 +247,29 @@ function scheduleCompetitiveWhrRunner(client, failureEvent) {
 }
 
 // The website rates Recharged RANKED reports itself (its ADR 0019) and asks for the players' rank roles in
-// CompetitiveRankRoleSync; the tick works those requests off right after the season transitions, so a request never
-// lands between a season start's role wipe and the new season. The website's rating and the transitions keep apart
-// through the database's season transition app lock.
+// CompetitiveRankRoleSync. The season transitions and those requests run one at a time, whether the tick, the
+// start-up, /ratedsetup or /ratedreset starts them, so a season start's role wipe always finishes before roles are
+// given again. The requests run detached: Discord's speed never holds up the tick's queue work, and one run at most
+// waits in line. The website's rating and the transitions keep apart through the season transition app lock.
+let seasonWorkTail = Promise.resolve();
+let rankRoleSyncWaiting = false;
+
+function runSeasonWork(work) {
+    const run = seasonWorkTail.then(work);
+    seasonWorkTail = run.catch(() => {});
+    return run;
+}
+
 function syncRequestedRankRoles(client, failureEvent) {
-    return processRankRoleSyncs(client, UTIL_CONSTANTS.GUILD_ID).catch(error => {
-        logBackgroundJobError(client, failureEvent, error);
+    if (rankRoleSyncWaiting) return seasonWorkTail;
+    rankRoleSyncWaiting = true;
+    return runSeasonWork(async () => {
+        rankRoleSyncWaiting = false;
+        try {
+            await processRankRoleSyncs(client, UTIL_CONSTANTS.GUILD_ID);
+        } catch (error) {
+            logBackgroundJobError(client, failureEvent, error);
+        }
     });
 }
 
@@ -274,10 +291,10 @@ function pruneReportableMatches(now) {
 async function tick(client) {
     const now = Date.now();
     pruneReportableMatches(now);
-    await handleAutomaticSeasonTransitions(client).catch(error => {
+    await runSeasonWork(() => handleAutomaticSeasonTransitions(client)).catch(error => {
         logBackgroundJobError(client, 'season.transition_failed', error);
     });
-    await syncRequestedRankRoles(client, 'rank_roles.sync_failed');
+    syncRequestedRankRoles(client, 'rank_roles.sync_failed');
 
     const searches = [...state.activeSearchesById.values()];
     for (const search of searches) {
@@ -372,12 +389,12 @@ async function ensureCompetitiveRatedQueue(client) {
         meta.channelLockApplied = false;
     }
     try {
-        await handleAutomaticSeasonTransitions(client);
+        await runSeasonWork(() => handleAutomaticSeasonTransitions(client));
     } catch (err) {
         console.error(`[RatedQueue] Season transition recovery failed: ${err.message}`);
         logBackgroundJobError(client, 'season.transition_recovery_failed', err);
     }
-    await syncRequestedRankRoles(client, 'rank_roles.sync_recovery_failed');
+    syncRequestedRankRoles(client, 'rank_roles.sync_recovery_failed');
     try {
         await reconcileAllPanels(client);
     } catch (err) {
@@ -480,6 +497,8 @@ async function resetCompetitiveRatedQueue(client) {
 }
 
 function __resetState() {
+    seasonWorkTail = Promise.resolve();
+    rankRoleSyncWaiting = false;
     if (state.reconcileTimer) {
         clearInterval(state.reconcileTimer);
         state.reconcileTimer = null;
@@ -616,6 +635,7 @@ module.exports = {
     __runSeasonTransitionsForTests: handleAutomaticSeasonTransitions,
     __seedStateForTests,
     __tickForTests: tick,
+    __seasonWorkForTests: () => seasonWorkTail,
     applyLoserChoice,
     areSinglesSearchesCompatible,
     buildBalancedDoublesTeams,
